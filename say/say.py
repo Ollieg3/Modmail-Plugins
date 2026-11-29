@@ -2,7 +2,7 @@ from discord.ext import commands
 
 
 class Say(commands.Cog):
-    """A simple say command."""
+    """Say command."""
 
     def __init__(self, bot):
         self.bot = bot
