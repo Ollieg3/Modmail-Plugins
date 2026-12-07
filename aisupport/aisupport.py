@@ -62,7 +62,7 @@ def _make_embed(title: str, description: str, color: int = EMBED_COLOR) -> disco
 
 
 class AISupport(commands.Cog):
-    """Self-learning Modmail AI auto-responder using Groq with embeds, #ai-training, and channel ingest."""
+    """Formal-yet-friendly Modmail AI support cog with conversational #ai-training."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -71,6 +71,7 @@ class AISupport(commands.Cog):
         self.threads_coll = self.db["ai_support_threads"]
         self.pending_coll = self.db["ai_support_pending"]
         self.settings_coll = self.db["ai_support_settings"]
+        self.training_chat_coll = self.db["ai_support_training_chat"]
 
         self.api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.model = os.getenv("GROQ_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
@@ -107,8 +108,8 @@ class AISupport(commands.Cog):
         model_name: str,
         system_instruction: str,
         user_prompt: str,
-        max_tokens: int = 500,
-        temperature: float = 0.2,
+        max_tokens: int = 550,
+        temperature: float = 0.4,
     ) -> tuple[str | None, str | None, int | None]:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -148,8 +149,8 @@ class AISupport(commands.Cog):
         self,
         system_instruction: str,
         user_prompt: str,
-        max_tokens: int = 500,
-        temperature: float = 0.2,
+        max_tokens: int = 550,
+        temperature: float = 0.4,
     ) -> tuple[str | None, str | None]:
         if not self.api_key:
             return None, "GROQ_API_KEY is not set"
@@ -194,6 +195,51 @@ class AISupport(commands.Cog):
             content = r.get("content", "")
             lines.append(f"{idx}. [{topic}] {content}")
         return "\n".join(lines)
+
+    async def _get_recent_context(self, channel, current_message, limit: int = 6) -> str:
+        if not channel:
+            return ""
+        items = []
+        try:
+            async for msg in channel.history(limit=limit + 4):
+                if msg.id == getattr(current_message, "id", None):
+                    continue
+                txt = (msg.content or "").strip()
+                if not txt:
+                    continue
+                if txt.startswith("Passing this over to staff") or txt.startswith("Handing over to staff"):
+                    continue
+                who = "User" if not getattr(msg.author, "bot", False) else "Support"
+                items.append(f"{who}: {txt[:240]}")
+                if len(items) >= limit:
+                    break
+        except Exception:
+            pass
+        items.reverse()
+        return "\n".join(items)
+
+    async def _get_training_history(self, limit: int = 8) -> list[dict]:
+        docs = []
+        async for doc in self.training_chat_coll.find().sort("_id", -1).limit(limit):
+            docs.append(doc)
+        docs.reverse()
+        return docs
+
+    async def _append_training_history(self, role: str, text: str):
+        if not text:
+            return
+        await self.training_chat_coll.insert_one({
+            "role": role,
+            "text": text[:600],
+        })
+        # Keep only the most recent 30 turns
+        total = await self.training_chat_coll.count_documents({})
+        if total > 30:
+            oldest = []
+            async for doc in self.training_chat_coll.find().sort("_id", 1).limit(total - 30):
+                oldest.append(doc["_id"])
+            if oldest:
+                await self.training_chat_coll.delete_many({"_id": {"$in": oldest}})
 
     async def _get_training_channel(self):
         if not self.training_channel_id:
@@ -264,8 +310,8 @@ class AISupport(commands.Cog):
         return None
 
     async def _send_ticket_reply(self, channel, thread, text: str, fallback_message=None):
-        user_embed = _make_embed("Support Reply", text)
-        staff_embed = _make_embed("AI Support Reply", text)
+        user_embed = _make_embed("Support", text)
+        staff_embed = _make_embed("AI Reply", text)
 
         recipient = await self._resolve_recipient_user(channel, thread, fallback_message=fallback_message)
         if recipient and hasattr(recipient, "send"):
@@ -291,8 +337,8 @@ class AISupport(commands.Cog):
             return
         try:
             q_embed = _make_embed(
-                f"Training Question • {channel_name}",
-                f"{question}\n\n*Reply to this message with the policy/answer so I know for next time.*",
+                f"Support Question • {channel_name}",
+                f"{question}\n\n*Feel free to reply here with how you would like this handled.*",
             )
             q_embed.set_footer(text=f"Ticket ID: {thread_id_str}")
             prompt_msg = await t_ch.send(embed=q_embed)
@@ -320,7 +366,7 @@ class AISupport(commands.Cog):
         ping = f"<@&{self.staff_role_id}>" if self.staff_role_id else ""
         handoff_embed = _make_embed(
             "Staff Handoff",
-            f"Handing over to staff ({reason}). AI is now paused on this ticket.",
+            f"I'm passing this ticket over to our staff team ({reason}) so they can assist you directly.",
         )
         try:
             await channel.send(content=ping or None, embed=handoff_embed)
@@ -357,7 +403,7 @@ class AISupport(commands.Cog):
             r"\b(human|staff|mod|moderator|admin|person|agent|support team)\b",
             user_text.lower(),
         ):
-            await self._handoff_to_staff(channel, tid, "user requested human staff")
+            await self._handoff_to_staff(channel, tid, "requested staff assistance")
             return
 
         if state.get("answered_once") and _is_done_message(user_text):
@@ -365,7 +411,7 @@ class AISupport(commands.Cog):
                 await self._send_ticket_reply(
                     channel,
                     thread,
-                    "Got it—glad that helped! If anything else comes up, just reply here. Otherwise, a staff member will wrap this up shortly.",
+                    "You're very welcome! Please let us know if anything else comes up—otherwise a staff member will wrap this up shortly.",
                     fallback_message=message,
                 )
                 await self.threads_coll.update_one(
@@ -378,23 +424,33 @@ class AISupport(commands.Cog):
 
         rules = await self._get_rules()
         rules_text = self._format_rules_for_prompt(rules)
+        recent_ctx = await self._get_recent_context(channel, message, limit=6)
 
         system_prompt = (
-            "You are a Discord Modmail support assistant. Answer user questions strictly using the stored rules and FAQs below.\n"
-            "If the question is clearly answered by the rules/FAQs, set \"escalate\": false and write a clear, polite, concise reply, "
-            "ending with a brief check asking if they have any other questions.\n"
-            "If the question is NOT covered by the rules/FAQs, involves a ban appeal/user report/sensitive issue, or you are unsure, "
-            "set \"escalate\": true, set \"reply\": \"\", and write a concise \"training_question\" asking staff what policy to follow.\n"
-            "Respond ONLY with valid JSON in this exact format:\n"
+            "You are a polite, warm, and helpful Modmail support assistant.\n"
+            "Your tone should be formal enough to be respectful, clear, and dependable, yet friendly and approachable—never stiff, robotic, or overly casual.\n"
+            "Do not tack on robotic sign-offs like 'Is there anything else I can assist you with today?' on every reply.\n"
+            "Accuracy rules:\n"
+            "- Answer using ONLY facts, links, schedules, and policies supported by the STORED RULES & FAQS below.\n"
+            "- If a message builds naturally on recent messages in the ticket and is covered by the rules, answer smoothly.\n"
+            "- If the question is outside the stored rules/FAQs, requires staff judgment/action (such as appeals, reports, role/account changes, or staff applications), or you are unsure, "
+            "set \"escalate\": true, \"reply\": \"\", and write a clear, concise \"training_question\" asking how staff would like this handled.\n"
+            "Respond ONLY with valid JSON:\n"
             '{"escalate": false, "reply": "...", "reason": "...", "training_question": ""}\n\n'
             f"STORED RULES & FAQS:\n{rules_text}"
         )
 
+        prompt_parts = []
+        if recent_ctx:
+            prompt_parts.append(f"RECENT TICKET MESSAGES:\n{recent_ctx}")
+        prompt_parts.append(f"LATEST USER MESSAGE:\n{user_text}")
+        user_prompt = "\n\n".join(prompt_parts)
+
         reply_text, err = await self._call_groq(
             system_instruction=system_prompt,
-            user_prompt=user_text,
+            user_prompt=user_prompt,
             max_tokens=450,
-            temperature=0.2,
+            temperature=0.35,
         )
 
         if err or not reply_text:
@@ -407,19 +463,19 @@ class AISupport(commands.Cog):
                 channel,
                 tid,
                 "could not parse AI response",
-                training_question=f'A user asked: "{user_text[:220]}" — how should staff answer or handle this?',
+                training_question=f'A user sent: "{user_text[:220]}" — how should staff respond or handle this?',
             )
             return
 
         if parsed.get("escalate"):
             q = (
                 parsed.get("training_question")
-                or f'A user asked: "{user_text[:220]}" — what is our policy/answer for this?'
+                or f'A user asked: "{user_text[:220]}" — how should we answer or handle this?'
             ).strip()
             await self._handoff_to_staff(
                 channel,
                 tid,
-                parsed.get("reason") or "needs human review",
+                parsed.get("reason") or "needs staff assistance",
                 training_question=q,
             )
             return
@@ -429,8 +485,8 @@ class AISupport(commands.Cog):
             await self._handoff_to_staff(
                 channel,
                 tid,
-                "empty AI answer",
-                training_question=f'A user asked: "{user_text[:220]}" — what should the response be?',
+                "empty AI reply",
+                training_question=f'A user asked: "{user_text[:220]}" — how should we respond?',
             )
             return
 
@@ -442,7 +498,7 @@ class AISupport(commands.Cog):
                 upsert=True,
             )
         except Exception:
-            await self._handoff_to_staff(channel, tid, "failed to send thread reply")
+            await self._handoff_to_staff(channel, tid, "failed to send reply")
 
     @commands.Cog.listener()
     async def on_thread_ready(self, thread, *args, **kwargs):
@@ -533,8 +589,8 @@ class AISupport(commands.Cog):
 
         try:
             prop_embed = _make_embed(
-                f"Proposed Rule • {topic}",
-                f"{rule_text}\n\n*React with ✅ to save or ❌ to discard.*",
+                f"Suggested Policy / FAQ • {topic}",
+                f"{rule_text}\n\n*React with ✅ to add this or ❌ to leave it out.*",
             )
             prop_embed.set_footer(text=f"From closed ticket {tid}")
             proposal = await t_ch.send(embed=prop_embed)
@@ -573,16 +629,13 @@ class AISupport(commands.Cog):
             if t_ch:
                 await t_ch.send(
                     embed=_make_embed(
-                        f"Saved Rule • {doc['topic']}",
-                        doc["rule"],
+                        "Noted",
+                        f"I'll keep that in mind under **{doc['topic']}**: {doc['rule']}",
                     )
                 )
         elif t_ch:
             await t_ch.send(
-                embed=_make_embed(
-                    f"Discarded Rule • {doc['topic']}",
-                    doc["rule"],
-                )
+                embed=_make_embed("Got It", "Sounds good, I won't save that one.")
             )
 
     @commands.Cog.listener()
@@ -596,8 +649,13 @@ class AISupport(commands.Cog):
         if any(message.content.startswith(p) for p in prefixes if p):
             return
 
+        # 1. Conversational #ai-training channel
         if self.training_channel_id and message.channel.id == self.training_channel_id:
             if not await self._is_enabled():
+                return
+
+            user_msg = message.content.strip()
+            if not user_msg:
                 return
 
             ref_id = getattr(getattr(message, "reference", None), "message_id", None)
@@ -618,88 +676,84 @@ class AISupport(commands.Cog):
                 default=str,
             )
 
+            history = await self._get_training_history(limit=8)
+            history_text = "\n".join(
+                f"{'Staff' if h.get('role') == 'user' else 'AI'}: {h.get('text', '')}"
+                for h in history
+            )
+
             context_note = ""
             if pending_q:
                 context_note = (
-                    f"Staff is answering this question from a ticket: \"{pending_q.get('question', '')}\"\n"
+                    f"This message is a reply to a ticket question: \"{pending_q.get('question', '')}\"\n"
                 )
 
-            train_prompt = (
-                "You manage a Discord Modmail support knowledge base from natural-language staff messages.\n"
+            convo_prompt = (
+                "You are having a natural, friendly, collaborative conversation with staff in #ai-training "
+                "about how to help users and what policies/FAQs to follow.\n"
+                "Talk like a helpful teammate—conversational, clear, and natural. Do NOT sound like a database log or "
+                "announce 'No rule change made' during normal chat.\n"
+                "Only perform a database rule change (add/update/remove) when staff clearly states or confirms a rule, "
+                "policy, answer, correction, or removal to apply. If they are just chatting, asking a question, "
+                "brainstorming, or saying thanks, set \"db_action\": \"none\" and reply naturally in \"reply\".\n\n"
                 f"{context_note}"
-                f"Current rules JSON: {rules_json}\n\n"
-                f"Staff message: \"{message.content.strip()}\"\n\n"
-                "Decide whether to ADD a new rule, UPDATE an existing rule (by id), or REMOVE an existing rule (by id).\n"
+                f"Recent conversation:\n{history_text or '(none yet)'}\n\n"
+                f"Current stored rules JSON:\n{rules_json}\n\n"
+                f"Staff message:\n\"{user_msg}\"\n\n"
                 "Respond ONLY with valid JSON:\n"
-                '{"action": "add" | "update" | "remove" | "none", "id": null_or_id_str, "topic": "...", "content": "...", "summary": "what changed"}'
+                '{"reply": "natural conversational response", "db_action": "none" | "add" | "update" | "remove", "id": null_or_id_str, "topic": "...", "content": "..."}'
             )
 
             raw, err = await self._call_groq(
                 system_instruction="Output only valid JSON.",
-                user_prompt=train_prompt,
-                max_tokens=350,
-                temperature=0.1,
+                user_prompt=convo_prompt,
+                max_tokens=500,
+                temperature=0.45,
             )
             if err or not raw:
                 await message.channel.send(
-                    embed=_make_embed("Training Error", f"Couldn't process training update ({err}).")
+                    embed=_make_embed("Training Chat", f"Sorry, I hit a snag reaching Groq ({err}).")
                 )
                 return
 
             data = _extract_json_object(raw)
             if not data:
                 await message.channel.send(
-                    embed=_make_embed("Training Error", "Couldn't parse the rule update.")
+                    embed=_make_embed("Training Chat", "Sorry, I couldn't quite make sense of that response—could you try rephrasing?")
                 )
                 return
 
-            action = (data.get("action") or "none").lower()
-            if action == "add" and (data.get("content") or "").strip():
+            db_action = (data.get("db_action") or "none").lower()
+            if db_action == "add" and (data.get("content") or "").strip():
                 topic = str(data.get("topic") or "General").strip()[:80]
                 content = str(data.get("content")).strip()[:500]
                 await self.rules_coll.insert_one({"topic": topic, "content": content})
                 if pending_q:
                     await self.pending_coll.delete_one({"_id": pending_q["_id"]})
-                await message.channel.send(
-                    embed=_make_embed(f"Rule Added • {topic}", content)
-                )
-            elif action == "update" and data.get("id") and (data.get("content") or "").strip():
+            elif db_action == "update" and data.get("id") and (data.get("content") or "").strip():
                 try:
                     oid = ObjectId(str(data["id"]))
                     update_fields = {"content": str(data["content"]).strip()[:500]}
                     if (data.get("topic") or "").strip():
                         update_fields["topic"] = str(data["topic"]).strip()[:80]
                     await self.rules_coll.update_one({"_id": oid}, {"$set": update_fields})
-                    await message.channel.send(
-                        embed=_make_embed(
-                            "Rule Updated",
-                            data.get("summary") or update_fields["content"],
-                        )
-                    )
                 except Exception:
-                    await message.channel.send(
-                        embed=_make_embed("Training Error", "Couldn't match that rule ID to update.")
-                    )
-            elif action == "remove" and data.get("id"):
+                    pass
+            elif db_action == "remove" and data.get("id"):
                 try:
                     oid = ObjectId(str(data["id"]))
                     await self.rules_coll.delete_one({"_id": oid})
-                    await message.channel.send(
-                        embed=_make_embed(
-                            "Rule Removed",
-                            data.get("summary") or str(data["id"]),
-                        )
-                    )
                 except Exception:
-                    await message.channel.send(
-                        embed=_make_embed("Training Error", "Couldn't match that rule ID to remove.")
-                    )
-            else:
-                await message.channel.send(
-                    embed=_make_embed("Training Note", data.get("summary") or "No rule change made.")
-                )
+                    pass
+
+            reply_msg = (data.get("reply") or "").strip()
+            if reply_msg:
+                await self._append_training_history("user", user_msg)
+                await self._append_training_history("assistant", reply_msg)
+                await message.channel.send(embed=_make_embed("AI Support", reply_msg))
             return
 
+        # 2. Ticket channel handling
         thread = await self._get_modmail_thread_for_channel(message.channel)
         if not thread:
             return
@@ -761,7 +815,7 @@ class AISupport(commands.Cog):
             await ctx.send(
                 embed=_make_embed(
                     "Stored Rules",
-                    "No rules stored yet. Type in `#ai-training` or run `-aisupport ingest #channel` to train me!",
+                    "No rules stored yet. Chat with me in `#ai-training` or run `-aisupport ingest #channel` to get started.",
                 )
             )
             return
