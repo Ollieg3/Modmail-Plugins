@@ -309,8 +309,12 @@ class CustomLogviewer(commands.Cog):
         return f"Log #{log_doc.get('_id')}"
 
     async def get_member_roles(self, discord_user_id: int) -> set[int]:
-        guild_id_raw = os.getenv("GUILD_ID")
-        if not guild_id_raw or not guild_id_raw.isdigit():
+        guild_id_raw = (
+            os.getenv("MODMAIL_GUILD_ID")
+            or os.getenv("GUILD_ID")
+            or str(getattr(self.bot, "guild_id", "") or "")
+        ).strip()
+        if not guild_id_raw.isdigit():
             return set()
         guild = self.bot.get_guild(int(guild_id_raw))
         if not guild:
