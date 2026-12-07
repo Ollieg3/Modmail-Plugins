@@ -30,17 +30,17 @@ PREFERRED_MODEL_HINTS = (
 TEACH_PARSER_PROMPT = """You classify a Discord staff member's `-aiticket teach` instruction into structured bot configuration.
 Respond with VALID JSON ONLY using one of these three types:
 
-1. If the instruction tells the bot to greet/welcome users when a new ticket opens (optionally naming a snippet/alias like `-greeting` or `welcome`):
+1. If the instruction tells the bot to greet/welcome users when a new ticket opens (optionally naming a snippet or alias like `-greeting` or `welcome`):
 {
   "type": "greeting",
-  "snippet": "snippet_name_without_prefix_or_empty"
+  "snippet": "name_without_prefix_or_empty"
 }
 
 2. If the instruction tells the bot what to do when a user asks about a specific topic/intent (such as appeals, reports, bugs, partnerships) AND mentions using a snippet/alias, moving to a category, or pinging a role:
 {
   "type": "route",
   "name": "short_one_word_key",
-  "snippet": "snippet_name_without_prefix_or_null",
+  "snippet": "name_without_prefix_or_null",
   "category_id": "digits_or_null",
   "role_id": "digits_or_null",
   "description": "Clear description of when this route triggers"
@@ -283,19 +283,68 @@ class AITickets(commands.Cog):
                     continue
                 raise
 
-    # -------------------- SNIPPET, CATEGORY & TRANSCRIPT HELPERS --------------------
+    # -------------------- ALIAS, SNIPPET & CATEGORY HELPERS --------------------
 
-    def _get_modmail_snippet_text(self, snippet_name: str) -> str | None:
-        if not snippet_name:
-            return None
+    def _lookup_alias_or_snippet(self, name: str) -> tuple[str | None, str | None]:
+        """
+        Check Modmail's bot.aliases first, then bot.snippets.
+        Returns (kind, raw_value) where kind is 'alias', 'snippet', or None.
+        """
+        if not name:
+            return None, None
+        key = name.lower().strip().lstrip(self.bot.prefix)
+
+        # 1. Check Modmail aliases (stored in bot.aliases as dict[str, str | list])
+        aliases = getattr(self.bot, "aliases", None) or {}
+        if key in aliases:
+            val = aliases[key]
+            if isinstance(val, list):
+                val = val[0] if val else ""
+            if isinstance(val, str) and val.strip():
+                return "alias", val.strip()
+
+        # 2. Check Modmail snippets (stored in bot.snippets)
         snippets = getattr(self.bot, "snippets", None) or {}
-        key = snippet_name.lower().strip().lstrip(self.bot.prefix)
-        val = snippets.get(key)
-        if not val:
-            return None
-        if isinstance(val, str):
-            return val
-        return getattr(val, "content", None) or getattr(val, "text", None)
+        if key in snippets:
+            val = snippets[key]
+            text = val if isinstance(val, str) else (getattr(val, "content", None) or getattr(val, "text", None))
+            if text and str(text).strip():
+                return "snippet", str(text).strip()
+
+        return None, None
+
+    def _extract_reply_from_alias(self, alias_cmd: str, thread) -> str:
+        """
+        Convert a Modmail alias target (e.g. 'areply Hello {recipient}!' or 'reply Hi')
+        into clean message text for the user.
+        """
+        text = alias_cmd.strip().lstrip(self.bot.prefix)
+        parts = text.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in (
+            "reply", "r", "areply", "ar", "anonreply", "plainreply", "preply", "say"
+        ):
+            body = parts[1].strip()
+        else:
+            body = text
+
+        # Support common Modmail template placeholders if present in the alias
+        recipient = getattr(thread, "recipient", None)
+        if recipient:
+            body = (
+                body.replace("{recipient}", str(recipient))
+                .replace("{recipient.name}", getattr(recipient, "name", str(recipient)))
+                .replace("{recipient.mention}", getattr(recipient, "mention", str(recipient)))
+            )
+        return body
+
+    async def _resolve_action_text(self, name: str, thread) -> tuple[str | None, str | None]:
+        """Resolve an alias or snippet name into (kind, message_text)."""
+        kind, raw_val = self._lookup_alias_or_snippet(name)
+        if kind == "alias" and raw_val:
+            return "alias", self._extract_reply_from_alias(raw_val, thread)
+        if kind == "snippet" and raw_val:
+            return "snippet", raw_val
+        return None, None
 
     def _find_category(self, guild: discord.Guild, raw_cat) -> discord.CategoryChannel | None:
         if not raw_cat or not guild:
@@ -427,17 +476,17 @@ class AITickets(commands.Cog):
         needs_staff = bool(decision.get("needs_staff", False))
         reply_text = decision.get("reply", "")
 
-        used_snippet_name = None
+        used_action_label = None
         moved_cat_name = None
         ping_text = None
 
         if route_cfg:
             needs_staff = True
-            snippet_name = (route_cfg.get("snippet") or "").strip()
-            snippet_text = self._get_modmail_snippet_text(snippet_name)
-            if snippet_text:
-                reply_text = snippet_text
-                used_snippet_name = snippet_name
+            action_name = (route_cfg.get("snippet") or "").strip()
+            kind, resolved_text = await self._resolve_action_text(action_name, thread)
+            if resolved_text:
+                reply_text = resolved_text
+                used_action_label = f"{kind.capitalize()}: `{action_name}`"
 
             cat_id = route_cfg.get("category_id")
             if cat_id:
@@ -463,8 +512,8 @@ class AITickets(commands.Cog):
         status_bits = []
         if route_cfg:
             status_bits.append(f"Route: `{route_key}`")
-        if used_snippet_name:
-            status_bits.append(f"Snippet: `{used_snippet_name}`")
+        if used_action_label:
+            status_bits.append(used_action_label)
         if moved_cat_name:
             status_bits.append(f"Moved to: `{moved_cat_name}`")
 
@@ -547,23 +596,23 @@ class AITickets(commands.Cog):
             f"**AI Auto-Responder:** `{'ON' if enabled else 'OFF'}` | "
             f"**Auto-Learn:** `{'ON' if autolearn else 'OFF'}` | "
             f"**Model:** `{current_model}`\n"
-            f"**Greeting Snippet:** `{greeting if greeting else 'None'}` | "
+            f"**Greeting Alias/Snippet:** `{greeting if greeting else 'None'}` | "
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
             f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}`\n\n"
             f"**Setup & Training Commands:**\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn AI auto-replies on or off\n"
-            f"• `{p}aiticket teach <plain English rule, FAQ, or workflow>` — Teach facts OR actions in plain English!\n"
+            f"• `{p}aiticket teach <plain English rule, FAQ, or workflow>` — Teach facts OR alias/snippet actions!\n"
+            f"• `{p}aiticket greeting <alias_or_snippet|none>` — Set or clear the welcome greeting alias/snippet\n"
             f"• `{p}aiticket info <text>` — Set server/game overview & rules\n"
             f"• `{p}aiticket learn` — Extract & save the Q&A from this ticket\n"
             f"• `{p}aiticket memory` / `forget <#>` — View or delete learned facts\n"
-            f"• `{p}aiticket routes` / `route remove <name>` — View or delete workflow routes\n"
-            f"• `{p}aiticket greeting <snippet|none>` — Set or clear the welcome greeting snippet"
+            f"• `{p}aiticket routes` / `route remove <name>` — View or delete workflow routes"
         )
 
     @aiticket.command(name="teach")
     @commands.has_permissions(manage_messages=True)
     async def aiticket_teach(self, ctx, *, instruction: str):
-        """Teach the AI a fact, a welcome greeting, or a snippet+category route in plain English!"""
+        """Teach the AI a fact, a welcome greeting alias/snippet, or a route in plain English!"""
         if not self.client:
             count = await self._add_learned_item(instruction)
             await ctx.send(f"✅ Saved to AI memory (total learned items: **{count}**):\n> {instruction}")
@@ -578,22 +627,26 @@ class AITickets(commands.Cog):
 
         kind = str(parsed.get("type", "fact")).lower().strip()
 
-        # 1. Greeting workflow
+        # 1. Greeting workflow (supports both Modmail aliases and snippets)
         if kind == "greeting":
-            snip = str(parsed.get("snippet") or "").lower().strip().lstrip(ctx.prefix)
-            if not snip:
+            name = str(parsed.get("snippet") or "").lower().strip().lstrip(ctx.prefix)
+            if not name:
                 await ctx.send(
-                    f"ℹ️ Which snippet should I use for greetings? Tell me like:\n"
-                    f"`{ctx.prefix}aiticket teach use the -greeting snippet when a new ticket opens`"
+                    f"ℹ️ Which alias or snippet should I use for greetings? Tell me like:\n"
+                    f"`{ctx.prefix}aiticket teach use the -greeting alias when a new ticket opens`"
                 )
                 return
-            snip_text = self._get_modmail_snippet_text(snip)
-            await self._update_settings({"greeting_snippet": snip})
-            status = "found and active!" if snip_text else "warning: snippet not found yet—make sure it exists in Modmail snippets."
-            await ctx.send(f"✅ **Learned New-Ticket Greeting!** I will now send the **`{snip}`** snippet whenever a new ticket opens ({status})")
+            found_kind, _ = self._lookup_alias_or_snippet(name)
+            await self._update_settings({"greeting_snippet": name})
+            status = (
+                f"found as Modmail **{found_kind}** and active!"
+                if found_kind
+                else "warning: not found in aliases or snippets yet—double-check `-alias` or `-snippet`."
+            )
+            await ctx.send(f"✅ **Learned New-Ticket Greeting!** I will now use **`{name}`** whenever a new ticket opens ({status})")
             return
 
-        # 2. Snippet + Category routing workflow
+        # 2. Alias/Snippet + Category routing workflow
         if kind == "route":
             key = str(parsed.get("name") or "custom").lower().strip().replace(" ", "_")
             raw_snip = parsed.get("snippet")
@@ -619,8 +672,9 @@ class AITickets(commands.Cog):
             }
             await self._save_routes(routes)
 
+            found_kind, _ = self._lookup_alias_or_snippet(snip_val) if snip_val else (None, None)
             snip_note = (
-                f"`{snip_val}` ({'found' if self._get_modmail_snippet_text(snip_val) else 'warning: snippet not found yet'})"
+                f"`{snip_val}` ({f'found {found_kind}' if found_kind else 'warning: alias/snippet not found yet'})"
                 if snip_val
                 else "`None`"
             )
@@ -628,7 +682,7 @@ class AITickets(commands.Cog):
             await ctx.send(
                 f"✅ **Learned Workflow Route (`{key}`):**\n"
                 f"• **When:** {desc}\n"
-                f"• **Send Snippet:** {snip_note}\n"
+                f"• **Alias / Snippet:** {snip_note}\n"
                 f"• **Move to Category:** {cat_note}\n"
                 f"• **Staff Ping:** {f'<@&{role_val}>' if role_val else '`None`'}"
             )
@@ -641,20 +695,25 @@ class AITickets(commands.Cog):
 
     @aiticket.command(name="greeting")
     @commands.has_permissions(manage_messages=True)
-    async def aiticket_greeting(self, ctx, snippet_name: str = None):
-        if not snippet_name:
+    async def aiticket_greeting(self, ctx, name: str = None):
+        """Set a Modmail alias or snippet to send when a new ticket opens (or 'none')."""
+        if not name:
             current = await self._get_greeting_snippet()
-            await ctx.send(f"Current auto-greeting snippet: `{current if current else 'None'}`")
+            await ctx.send(f"Current auto-greeting alias/snippet: `{current if current else 'None'}`")
             return
-        if snippet_name.lower() in ("none", "off", "clear"):
+        if name.lower() in ("none", "off", "clear"):
             await self._update_settings({"greeting_snippet": ""})
-            await ctx.send("Cleared automatic new-ticket greeting snippet.")
+            await ctx.send("Cleared automatic new-ticket greeting.")
             return
-        clean = snippet_name.lower().strip().lstrip(ctx.prefix)
-        snip_text = self._get_modmail_snippet_text(clean)
+        clean = name.lower().strip().lstrip(ctx.prefix)
+        found_kind, _ = self._lookup_alias_or_snippet(clean)
         await self._update_settings({"greeting_snippet": clean})
-        status = "found and ready!" if snip_text else "warning: snippet not found yet—make sure it exists in Modmail snippets."
-        await ctx.send(f"✅ New-ticket auto-greeting set to snippet **`{clean}`** ({status})")
+        status = (
+            f"found as Modmail **{found_kind}** and ready!"
+            if found_kind
+            else "warning: not found in aliases or snippets yet."
+        )
+        await ctx.send(f"✅ New-ticket auto-greeting set to **`{clean}`** ({status})")
 
     @aiticket.command(name="toggle")
     @commands.has_permissions(manage_messages=True)
@@ -715,13 +774,14 @@ class AITickets(commands.Cog):
             p = ctx.prefix
             await ctx.send(
                 "No workflow routes set yet.\n"
-                f"Teach one in plain English with:\n`{p}aiticket teach when someone wants to appeal, send the -appeal snippet and move the ticket to category 123456789012345678`"
+                f"Teach one in plain English with:\n`{p}aiticket teach when someone wants to appeal, send the -appeal alias and move the ticket to Appeals`"
             )
             return
         lines = []
         for name, cfg in routes.items():
             snip = cfg.get("snippet") or "None"
-            snip_status = "OK" if self._get_modmail_snippet_text(snip) else ("N/A" if snip == "None" else "Not found")
+            found_kind, _ = self._lookup_alias_or_snippet(snip) if snip != "None" else (None, None)
+            snip_status = f"OK ({found_kind})" if found_kind else ("N/A" if snip == "None" else "Not found")
             cat_id = cfg.get("category_id")
             cat_obj = ctx.guild.get_channel(int(cat_id)) if cat_id else None
             cat_str = f"`{cat_obj.name}`" if cat_obj else (f"`{cat_id}` (missing)" if cat_id else "None")
@@ -729,7 +789,7 @@ class AITickets(commands.Cog):
             role_str = f"<@&{role_id}>" if role_id else "None"
             desc = cfg.get("description", "")
             lines.append(
-                f"• **{name}** — Snippet: `{snip}` ({snip_status}) | Category: {cat_str} | Ping: {role_str}\n"
+                f"• **{name}** — Alias/Snippet: `{snip}` ({snip_status}) | Category: {cat_str} | Ping: {role_str}\n"
                 f"  *Trigger:* {desc}"
             )
         await ctx.send("**Configured AI Workflow Routes:**\n" + "\n".join(lines)[:1900])
@@ -823,13 +883,13 @@ class AITickets(commands.Cog):
         if await self._is_enabled():
             greeting_name = await self._get_greeting_snippet()
             if greeting_name:
-                snip_text = self._get_modmail_snippet_text(greeting_name)
-                if snip_text:
+                kind, resolved_text = await self._resolve_action_text(greeting_name, thread)
+                if resolved_text:
                     try:
                         await self._send_dm_and_log(
                             thread=thread,
-                            text=snip_text,
-                            log_title=f"AI Auto-Greeting (`{greeting_name}`)",
+                            text=resolved_text,
+                            log_title=f"AI Auto-Greeting ({kind}: `{greeting_name}`)",
                             color=discord.Color.blurple(),
                         )
                         self._greeted_channels.add(thread.channel.id)
