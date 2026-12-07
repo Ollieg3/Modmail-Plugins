@@ -626,7 +626,9 @@ class AITickets(commands.Cog):
                     pass
 
         # 2. Fallback: write directly to Modmail's logs collection in kyb3r/modmail schema
-        logs_coll = getattr(getattr(self.bot, "api", None), "logs", None) or getattr(self.bot.db, "logs", None)
+        api_logs = getattr(getattr(self.bot, "api", None), "logs", None)
+        db_logs = getattr(getattr(self.bot, "db", None), "logs", None)
+        logs_coll = api_logs if api_logs is not None else db_logs
         thread_id = getattr(thread, "id", None) or getattr(thread, "_id", None)
         if logs_coll is not None and thread_id is not None:
             log_entry = {
