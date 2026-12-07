@@ -71,7 +71,7 @@ class CustomLogviewer(commands.Cog):
 
     async def can_view_log(self, discord_user_id: int, log_doc: dict) -> bool:
         cfg = await self.get_config()
-        guild_id_raw = os.getenv("GUILD_ID")
+        guild_id_raw = os.getenv("MODMAIL_GUILD_ID")
         guild = self.bot.get_guild(int(guild_id_raw)) if guild_id_raw and guild_id_raw.isdigit() else None
         member = guild.get_member(discord_user_id) if guild else None
         member_roles = {r.id for r in member.roles} if member else set()
