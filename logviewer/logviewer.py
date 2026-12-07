@@ -110,11 +110,14 @@ class AuthLogviewer(commands.Cog):
         )
 
     def _get_config_val(self, key: str, default: str = "") -> str:
-        val = (
-            self.plugin_settings.get(key)
-            or self.bot.config.get(key)
-            or os.getenv(key.upper())
-        )
+        val = self.plugin_settings.get(key)
+        if not val:
+            try:
+                val = self.bot.config.get(key)
+            except Exception:
+                val = None
+        if not val:
+            val = os.getenv(key.upper())
         if not val and key == "logviewer_port":
             val = os.getenv("SERVER_PORT") or os.getenv("PORT")
         return str(val).strip() if val else default
@@ -140,7 +143,10 @@ class AuthLogviewer(commands.Cog):
             return bool(member_role_ids.intersection(self.base_viewer_roles))
 
         # 3. Fallback to Modmail's configured staff roles (Supporter / Moderator / Admin)
-        level_perms = self.bot.config.get("level_permissions", {})
+        try:
+            level_perms = self.bot.config.get("level_permissions", {})
+        except Exception:
+            level_perms = {}
         for level_name in ("SUPPORTER", "MODERATOR", "ADMINISTRATOR"):
             perms = level_perms.get(level_name, [])
             for entry in perms:
@@ -596,27 +602,3 @@ class AuthLogviewer(commands.Cog):
 <title>{html.escape(title)}</title>
 <style>
   body {{ background: #1e1f22; color: #dbdee1; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; }}
-  .container {{ max-width: 920px; margin: 0 auto; }}
-  .topbar {{ display: flex; justify-content: space-between; align-items: center; background: #2b2d31; padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; }}
-  a {{ color: #5865f2; text-decoration: none; }}
-  a:hover {{ text-decoration: underline; }}
-  table {{ width: 100%; border-collapse: collapse; background: #2b2d31; border-radius: 8px; overflow: hidden; }}
-  th, td {{ padding: 12px 16px; text-align: left; border-bottom: 1px solid #3f4147; }}
-  th {{ background: #232428; color: #b5bac1; font-size: 0.85rem; text-transform: uppercase; }}
-  .badge {{ background: #da373c; color: #fff; font-size: 0.75rem; padding: 2px 6px; border-radius: 4px; margin-left: 6px; }}
-  .msg {{ background: #2b2d31; padding: 12px 16px; border-radius: 8px; margin-bottom: 10px; border-left: 4px solid #5865f2; }}
-  .msg.user {{ border-left-color: #23a559; }}
-  .msg.internal {{ border-left-color: #f0b232; background: #2f2d28; }}
-  .meta {{ font-size: 0.85rem; margin-bottom: 6px; color: #b5bac1; }}
-  .tag {{ background: #3f4147; padding: 1px 6px; border-radius: 4px; font-size: 0.75rem; margin: 0 6px; }}
-  .body {{ line-height: 1.45; word-wrap: break-word; }}
-  .att {{ margin-top: 8px; font-size: 0.9rem; }}
-</style>
-</head>
-<body><div class="container">{body_html}</div></body>
-</html>"""
-        return web.Response(text=page, content_type="text/html", status=status)
-
-
-async def setup(bot):
-    await bot.add_cog(AuthLogviewer(bot))
