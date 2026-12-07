@@ -19,6 +19,9 @@ BASE_CSS = """
   --accent: #FB5204;
   --accent-hover: #e04800;
   --accent-soft: rgba(251, 82, 4, 0.14);
+  --internal-bg: rgba(251, 191, 36, 0.08);
+  --internal-border: rgba(251, 191, 36, 0.35);
+  --internal-badge: #d97706;
 }
 * { box-sizing: border-box; }
 body {
@@ -133,9 +136,37 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
 .toolbar h2 { margin: 0; font-size: 1.25rem; }
+.transcript-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-top: 12px;
+}
+.toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.toggle-label input {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
 .search-input {
   width: 100%;
   max-width: 320px;
@@ -186,7 +217,7 @@ body {
   font-size: 0.9rem;
 }
 .back-link:hover { color: var(--accent); }
-.msg-list { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+.msg-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
 .msg-box {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -194,6 +225,12 @@ body {
   padding: 12px 14px;
 }
 .msg-box.staff { border-left: 3px solid var(--accent); }
+.msg-box.internal {
+  background: var(--internal-bg);
+  border-color: var(--internal-border);
+  border-left: 3px solid var(--internal-badge);
+}
+.msg-box.hidden-internal { display: none; }
 .msg-head {
   display: flex;
   align-items: center;
@@ -211,12 +248,21 @@ body {
   border-radius: 4px;
   text-transform: uppercase;
 }
+.internal-badge {
+  background: var(--internal-badge);
+  color: #121316;
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+}
 .msg-time { color: var(--muted); font-size: 0.76rem; margin-left: auto; }
 .msg-body { color: var(--text); white-space: pre-wrap; word-break: break-word; }
 .empty { color: var(--muted); padding: 16px 0; }
 """
 
-SEARCH_SCRIPT = """
+PAGE_SCRIPT = """
 const search = document.getElementById("logSearch");
 if (search) {
   search.addEventListener("input", () => {
@@ -226,6 +272,18 @@ if (search) {
       el.style.display = hay.includes(q) ? "" : "none";
     });
   });
+}
+
+const internalToggle = document.getElementById("toggleInternal");
+if (internalToggle) {
+  const applyInternalState = () => {
+    const show = internalToggle.checked;
+    document.querySelectorAll(".msg-box.internal").forEach((el) => {
+      el.classList.toggle("hidden-internal", !show);
+    });
+  };
+  internalToggle.addEventListener("change", applyInternalState);
+  applyInternalState();
 }
 """
 
@@ -369,7 +427,7 @@ class CustomLogviewer(commands.Cog):
             nav_right,
             '</div></header><main class="container"><div class="card">',
             body_html,
-            f"</div></main><script>{SEARCH_SCRIPT}</script></body></html>",
+            f"</div></main><script>{PAGE_SCRIPT}</script></body></html>",
         ]
         return web.Response(text="".join(parts), content_type="text/html", status=status)
 
@@ -503,15 +561,22 @@ class CustomLogviewer(commands.Cog):
         cat = self.extract_category_key(log_doc) or "General"
         messages = log_doc.get("messages", [])
         msg_cards = []
+        internal_count = 0
 
         for m in messages:
             author_obj = m.get("author") or {}
             author = html.escape(
                 str(author_obj.get("name") or author_obj.get("username") or "Unknown")
             )
+            msg_type = str(m.get("type") or "").lower()
+            is_internal = bool(m.get("internal") or msg_type == "internal")
             is_staff = bool(
-                m.get("type") == "thread_message" or author_obj.get("mod") or author_obj.get("staff")
+                not is_internal
+                and (msg_type == "thread_message" or author_obj.get("mod") or author_obj.get("staff"))
             )
+            if is_internal:
+                internal_count += 1
+
             timestamp = html.escape(str(m.get("timestamp") or ""))
             content = html.escape(str(m.get("content") or ""))
 
@@ -528,16 +593,34 @@ class CustomLogviewer(commands.Cog):
                         )
                 att_html = "".join(links)
 
-            staff_badge = '<span class="staff-badge">Staff</span>' if is_staff else ""
+            if is_internal:
+                role_badge = '<span class="internal-badge">Internal</span>'
+                extra_cls = " internal"
+            elif is_staff:
+                role_badge = '<span class="staff-badge">Staff</span>'
+                extra_cls = " staff"
+            else:
+                role_badge = ""
+                extra_cls = ""
+
             time_span = f'<span class="msg-time">{timestamp}</span>' if timestamp else ""
-            staff_cls = " staff" if is_staff else ""
 
             msg_cards.append(
-                f'<div class="msg-box{staff_cls}">'
-                f'<div class="msg-head"><span class="msg-author">{author}</span>{staff_badge}{time_span}</div>'
+                f'<div class="msg-box{extra_cls}">'
+                f'<div class="msg-head"><span class="msg-author">{author}</span>{role_badge}{time_span}</div>'
                 f'<div class="msg-body">{content}</div>'
                 f"{att_html}</div>"
             )
+
+        toggle_bar = (
+            '<div class="transcript-bar">'
+            f'<span class="log-meta">{len(msg_cards)} total message(s) • {internal_count} internal</span>'
+            '<label class="toggle-label">'
+            '<input id="toggleInternal" type="checkbox" checked>'
+            "<span>Show internal messages</span>"
+            "</label>"
+            "</div>"
+        )
 
         body = (
             '<a class="back-link" href="/">← Back to logs</a>'
@@ -545,6 +628,7 @@ class CustomLogviewer(commands.Cog):
             f'<div><h2>{html.escape(title)}</h2><div class="log-meta">Log ID: {html.escape(log_id)}</div></div>'
             f'<span class="cat-tag">{html.escape(cat)}</span>'
             "</div>"
+            + toggle_bar
             + (
                 '<div class="msg-list">' + "".join(msg_cards) + "</div>"
                 if msg_cards
