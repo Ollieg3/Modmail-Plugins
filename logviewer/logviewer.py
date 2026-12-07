@@ -227,3 +227,7 @@ class CustomLogviewer(commands.Cog):
             {"$unset": {f"category_locks.{category_key}": ""}},
         )
         await ctx.send(f"Removed category lock for `{category_key}`.")
+
+
+async def setup(bot):
+    await bot.add_cog(CustomLogviewer(bot))
