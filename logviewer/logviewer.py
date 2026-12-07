@@ -11,7 +11,6 @@ from discord.ext import commands
 
 
 DEFAULT_ACCENT = "#FB5204"
-DEFAULT_ACCENT_HOVER = "#e04800"
 HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 BASE_CSS = """
@@ -348,7 +347,6 @@ def format_short_timestamp(raw_ts) -> str:
             iso_s = s.replace("Z", "+00:00")
             dt = datetime.fromisoformat(iso_s)
         except ValueError:
-            # Fallback for strings like "2026-12-07 08:42:19"
             m = re.search(r"(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2})", s)
             if m:
                 try:
@@ -360,6 +358,19 @@ def format_short_timestamp(raw_ts) -> str:
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc)
     return dt.strftime("%b %d %H:%M")
+
+
+def extract_recipient_id(log_doc: dict) -> str | None:
+    for key in ("recipient_id", "user_id", "opener_id"):
+        val = log_doc.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    recipient = log_doc.get("recipient")
+    if isinstance(recipient, dict):
+        val = recipient.get("id") or recipient.get("_id")
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
 
 
 class CustomLogviewer(commands.Cog):
@@ -410,10 +421,59 @@ class CustomLogviewer(commands.Cog):
             "_id": "settings",
             "allowed_roles": [],
             "allowed_users": [],
+            "exec_roles": [],
             "category_locks": {},
             "accent_color": DEFAULT_ACCENT,
             "logo_url": None,
         }
+
+    def get_target_guilds(self):
+        guilds = []
+        seen = set()
+        for raw in (
+            os.getenv("MODMAIL_GUILD_ID"),
+            os.getenv("GUILD_ID"),
+            str(getattr(self.bot, "guild_id", "") or ""),
+        ):
+            if raw and raw.strip().isdigit():
+                gid = int(raw.strip())
+                if gid not in seen:
+                    seen.add(gid)
+                    g = self.bot.get_guild(gid)
+                    if g:
+                        guilds.append(g)
+        return guilds
+
+    def format_role_name(self, role_id: int) -> str:
+        rid = int(role_id)
+        for guild in self.get_target_guilds():
+            role = guild.get_role(rid)
+            if role:
+                return f"@{role.name}"
+        return f"Role ({rid})"
+
+    def format_user_name(self, user_id: int) -> str:
+        uid = int(user_id)
+        for guild in self.get_target_guilds():
+            member = guild.get_member(uid)
+            if member:
+                return f"@{member.display_name}"
+        user = self.bot.get_user(uid)
+        if user:
+            return f"@{user.display_name}"
+        return f"User ({uid})"
+
+    def format_category_name(self, cat_key: str | None) -> str:
+        if not cat_key:
+            return "General"
+        raw = str(cat_key).strip()
+        if raw.isdigit():
+            cid = int(raw)
+            for guild in self.get_target_guilds():
+                ch = guild.get_channel(cid)
+                if ch and getattr(ch, "name", None):
+                    return str(ch.name)
+        return raw
 
     def get_session_user(self, request):
         token = request.cookies.get("lv_session")
@@ -443,16 +503,10 @@ class CustomLogviewer(commands.Cog):
         return f"Log #{log_doc.get('_id')}"
 
     async def get_member_roles(self, discord_user_id: int) -> set[int]:
-        guild_id_raw = (
-            os.getenv("MODMAIL_GUILD_ID")
-            or os.getenv("GUILD_ID")
-            or str(getattr(self.bot, "guild_id", "") or "")
-        ).strip()
-        if not guild_id_raw.isdigit():
+        guilds = self.get_target_guilds()
+        if not guilds:
             return set()
-        guild = self.bot.get_guild(int(guild_id_raw))
-        if not guild:
-            return set()
+        guild = guilds[0]
         member = guild.get_member(discord_user_id)
         if not member:
             try:
@@ -464,6 +518,10 @@ class CustomLogviewer(commands.Cog):
     async def can_view_log(self, discord_user_id: int, log_doc: dict) -> bool:
         cfg = await self.get_config()
         member_roles = await self.get_member_roles(discord_user_id)
+
+        exec_roles = {int(r) for r in cfg.get("exec_roles", [])}
+        if member_roles & exec_roles:
+            return True
 
         cat_key = self.extract_category_key(log_doc)
         locks = cfg.get("category_locks", {})
@@ -542,13 +600,14 @@ class CustomLogviewer(commands.Cog):
             if await self.can_view_log(uid, log_doc):
                 lid = str(log_doc.get("_id"))
                 title = self.extract_log_title(log_doc)
-                cat = self.extract_category_key(log_doc) or "General"
-                search_text = f"{lid} {title} {cat}"
+                cat_key = self.extract_category_key(log_doc)
+                cat_name = self.format_category_name(cat_key)
+                search_text = f"{lid} {title} {cat_name} {cat_key or ''}"
                 items.append(
                     f'<a class="log-item" href="/logs/{html.escape(lid)}" data-search="{html.escape(search_text)}">'
                     f'<div><div class="log-title">{html.escape(title)}</div>'
                     f'<div class="log-meta">ID: {html.escape(lid)}</div></div>'
-                    f'<span class="cat-tag">{html.escape(cat)}</span></a>'
+                    f'<span class="cat-tag">{html.escape(cat_name)}</span></a>'
                 )
 
         list_html = (
@@ -649,21 +708,38 @@ class CustomLogviewer(commands.Cog):
             return await self.render_page("Access Denied", denied_html, user=user, status=403)
 
         title = self.extract_log_title(log_doc)
-        cat = self.extract_category_key(log_doc) or "General"
+        cat_name = self.format_category_name(self.extract_category_key(log_doc))
+        recipient_id = extract_recipient_id(log_doc)
         messages = log_doc.get("messages", [])
         msg_cards = []
         internal_count = 0
 
         for m in messages:
             author_obj = m.get("author") or {}
+            author_id_raw = (
+                m.get("author_id")
+                or author_obj.get("id")
+                or author_obj.get("_id")
+            )
+            author_id = str(author_id_raw).strip() if author_id_raw is not None else ""
+
             author = html.escape(
                 str(author_obj.get("name") or author_obj.get("username") or "Unknown")
             )
             msg_type = str(m.get("type") or "").lower()
-            is_internal = bool(m.get("internal") or msg_type == "internal")
+            is_internal = bool(m.get("internal") or msg_type in {"internal", "system", "note"})
+
+            is_opener = bool(recipient_id and author_id and author_id == recipient_id)
+            explicit_user_msg = msg_type in {"user", "user_message", "dm", "incoming", "ticket_user"}
+            explicit_staff_msg = msg_type in {"thread_message", "staff", "reply", "outgoing"} or bool(
+                author_obj.get("mod") or author_obj.get("staff")
+            )
+
             is_staff = bool(
                 not is_internal
-                and (msg_type == "thread_message" or author_obj.get("mod") or author_obj.get("staff"))
+                and not is_opener
+                and not explicit_user_msg
+                and explicit_staff_msg
             )
             if is_internal:
                 internal_count += 1
@@ -718,7 +794,7 @@ class CustomLogviewer(commands.Cog):
             '<a class="back-link" href="/">← Back to logs</a>'
             '<div class="toolbar">'
             f'<div><h2>{html.escape(title)}</h2><div class="log-meta">Log ID: {html.escape(log_id)}</div></div>'
-            f'<span class="cat-tag">{html.escape(cat)}</span>'
+            f'<span class="cat-tag">{html.escape(cat_name)}</span>'
             "</div>"
             + toggle_bar
             + (
@@ -741,31 +817,48 @@ class CustomLogviewer(commands.Cog):
     @loglock.command(name="status", aliases=["list"])
     @commands.is_owner()
     async def status(self, ctx):
-        """Show active permissions, category locks, and appearance settings."""
+        """Show active permissions, category locks, and theme settings."""
         cfg = await self.get_config()
         users = cfg.get("allowed_users", [])
         roles = cfg.get("allowed_roles", [])
+        exec_roles = cfg.get("exec_roles", [])
         locks = cfg.get("category_locks", {})
         color = cfg.get("accent_color") or DEFAULT_ACCENT
         logo = cfg.get("logo_url") or "Default GKX badge"
 
-        users_str = ", ".join(f"`{u}`" for u in users) if users else "*None*"
-        roles_str = ", ".join(f"`{r}`" for r in roles) if roles else "*None*"
+        users_str = ", ".join(self.format_user_name(u) for u in users) if users else "*None*"
+        roles_str = ", ".join(self.format_role_name(r) for r in roles) if roles else "*None*"
 
         if locks:
             lock_lines = []
             for cat_key, rule in locks.items():
-                r_list = ", ".join(f"`{r}`" for r in rule.get("roles", [])) or "*None*"
-                u_list = ", ".join(f"`{u}`" for u in rule.get("users", [])) or "*None*"
-                lock_lines.append(f"• **`{cat_key}`** — Roles: {r_list} | Users: {u_list}")
+                cat_label = self.format_category_name(cat_key)
+                r_list = (
+                    ", ".join(self.format_role_name(r) for r in rule.get("roles", []))
+                    or "*None*"
+                )
+                u_list = (
+                    ", ".join(self.format_user_name(u) for u in rule.get("users", []))
+                    or "*None*"
+                )
+                lock_lines.append(
+                    f"• **{cat_label}** (`{cat_key}`) is locked to {r_list} or {u_list}"
+                )
             locks_block = "\n".join(lock_lines)
         else:
             locks_block = "*None*"
 
+        exec_line = (
+            f"**Manual Exec Roles:** {', '.join(self.format_role_name(r) for r in exec_roles)}\n"
+            if exec_roles
+            else ""
+        )
+
         msg = (
             "**Logviewer Access & Restrictions**\n"
-            f"**General Allowed Users:** {users_str}\n"
+            f"{exec_line}"
             f"**General Allowed Roles:** {roles_str}\n"
+            f"**General Allowed Users:** {users_str}\n"
             f"**Accent Color:** `{color}` | **Logo:** `{logo}`\n\n"
             f"**Category Locks:**\n{locks_block}"
         )
@@ -779,7 +872,7 @@ class CustomLogviewer(commands.Cog):
             {"$addToSet": {"allowed_users": user_id}},
             upsert=True,
         )
-        await ctx.send(f"Added user `{user_id}` to general viewer access.")
+        await ctx.send(f"Added {self.format_user_name(user_id)} to general viewer access.")
 
     @loglock.command(name="allowrole")
     @commands.is_owner()
@@ -789,7 +882,7 @@ class CustomLogviewer(commands.Cog):
             {"$addToSet": {"allowed_roles": role_id}},
             upsert=True,
         )
-        await ctx.send(f"Added role `{role_id}` to general viewer access.")
+        await ctx.send(f"Added {self.format_role_name(role_id)} to general viewer access.")
 
     @loglock.command(name="lockrole")
     @commands.is_owner()
@@ -799,7 +892,10 @@ class CustomLogviewer(commands.Cog):
             {"$addToSet": {f"category_locks.{category_key}.roles": role_id}},
             upsert=True,
         )
-        await ctx.send(f"Locked category `{category_key}` to include role `{role_id}`.")
+        cat_label = self.format_category_name(category_key)
+        await ctx.send(
+            f"Locked **{cat_label}** (`{category_key}`) to include {self.format_role_name(role_id)}."
+        )
 
     @loglock.command(name="lockuser")
     @commands.is_owner()
@@ -809,7 +905,10 @@ class CustomLogviewer(commands.Cog):
             {"$addToSet": {f"category_locks.{category_key}.users": user_id}},
             upsert=True,
         )
-        await ctx.send(f"Locked category `{category_key}` to include user `{user_id}`.")
+        cat_label = self.format_category_name(category_key)
+        await ctx.send(
+            f"Locked **{cat_label}** (`{category_key}`) to include {self.format_user_name(user_id)}."
+        )
 
     @loglock.command(name="unlock")
     @commands.is_owner()
