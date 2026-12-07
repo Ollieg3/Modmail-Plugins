@@ -150,7 +150,7 @@ class AuthLogviewer(commands.Cog):
             )
 
     def _hook_logs_command(self):
-        """Wraps Modmail's built-in ?logs command to hide restricted ticket links in Discord."""
+        """Wraps Modmail's built-in logs command to hide restricted ticket links in Discord."""
         logs_cmd = self.bot.get_command("logs")
         if not logs_cmd or self._original_logs_cmd:
             return
@@ -197,8 +197,35 @@ class AuthLogviewer(commands.Cog):
             self._original_logs_cmd = None
 
     # ------------------------------------------------------------------
-    # Staff Commands for Role Locking
+    # Setup Status & Staff Commands for Role Locking
     # ------------------------------------------------------------------
+
+    @commands.command(name="logviewer")
+    @checks.has_permissions(PermissionLevel.ADMINISTRATOR)
+    async def logviewer_status(self, ctx):
+        """Shows setup status and the exact Discord OAuth2 Redirect URI to copy-paste."""
+        log_url = self._get_config_val("log_url", "").rstrip("/")
+        secret_set = bool(self._get_config_val("oauth_client_secret"))
+        port = self._get_config_val("logviewer_port", "25251")
+
+        url_status = f"✅ `{log_url}`" if log_url else "❌ Missing — run `-config set log_url https://your-domain.com`"
+        secret_status = "✅ Configured" if secret_set else "❌ Missing — run `-config set oauth_client_secret YOUR_SECRET` (in DMs!)"
+        callback_uri = f"`{log_url}/callback`" if log_url else "*Set `log_url` first to see your Callback URL*"
+
+        embed = discord.Embed(
+            title="Auth Logviewer Setup Status",
+            color=discord.Color.green() if (log_url and secret_set) else discord.Color.orange(),
+        )
+        embed.add_field(name="1. Public URL (`log_url`)", value=url_status, inline=False)
+        embed.add_field(name="2. OAuth2 Client Secret", value=secret_status, inline=False)
+        embed.add_field(
+            name="3. Discord Developer Portal Redirect URI",
+            value=f"Paste this into **OAuth2 -> Redirects**:\n{callback_uri}",
+            inline=False,
+        )
+        embed.add_field(name="Web Server Port", value=f"`{port}` (change via `-config set logviewer_port <port>`)", inline=False)
+        embed.set_footer(text="After changing log_url or port, run: -plugins reload logviewer")
+        await ctx.send(embed=embed)
 
     @commands.command(name="locklog")
     @checks.has_permissions(PermissionLevel.MODERATOR)
@@ -206,7 +233,7 @@ class AuthLogviewer(commands.Cog):
     async def lock_log(self, ctx, *roles: discord.Role):
         """Restrict the current ticket's web log to specific roles."""
         if not roles:
-            return await ctx.send("Specify at least one role. Example: `?locklog @Ownership`")
+            return await ctx.send("Specify at least one role. Example: `-locklog @Ownership`")
 
         role_ids = [str(r.id) for r in roles]
         res = await self.db.logs.update_one(
@@ -235,7 +262,7 @@ class AuthLogviewer(commands.Cog):
     async def log_lock_category(self, ctx, category: discord.CategoryChannel, *roles: discord.Role):
         """Automatically restrict logs for any ticket opened in or moved to a category."""
         if not roles:
-            return await ctx.send("Specify at least one role. Example: `?loglockcategory 123456789 @Ownership`")
+            return await ctx.send("Specify at least one role. Example: `-loglockcategory 123456789 @Ownership`")
 
         self.category_locks[str(category.id)] = [r.id for r in roles]
         await self._save_settings()
@@ -297,7 +324,7 @@ class AuthLogviewer(commands.Cog):
         app.router.add_get("/logs/{key}", self.handle_view_log)
 
         host = self._get_config_val("logviewer_host", "0.0.0.0")
-        port = int(self._get_config_val("logviewer_port", "8000"))
+        port = int(self._get_config_val("logviewer_port", "25251"))
 
         self.runner = web.AppRunner(app)
         await self.runner.setup()
