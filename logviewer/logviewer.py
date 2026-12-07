@@ -80,7 +80,6 @@ body {
   border-radius: 50%;
   background: var(--accent);
 }
-.uid { color: var(--muted); font-size: 0.78rem; }
 .container {
   max-width: 980px;
   margin: 28px auto;
@@ -291,6 +290,8 @@ class CustomLogviewer(commands.Cog):
     def extract_category_key(self, log_doc):
         for key in ("category_id", "category", "channel_category_id"):
             val = log_doc.get(key)
+            if isinstance(val, dict):
+                val = val.get("id") or val.get("_id") or val.get("name")
             if val is not None and str(val).strip():
                 return str(val)
         return None
@@ -307,16 +308,24 @@ class CustomLogviewer(commands.Cog):
                 return f"Ticket — {name}"
         return f"Log #{log_doc.get('_id')}"
 
+    async def get_member_roles(self, discord_user_id: int) -> set[int]:
+        guild_id_raw = os.getenv("GUILD_ID")
+        if not guild_id_raw or not guild_id_raw.isdigit():
+            return set()
+        guild = self.bot.get_guild(int(guild_id_raw))
+        if not guild:
+            return set()
+        member = guild.get_member(discord_user_id)
+        if not member:
+            try:
+                member = await guild.fetch_member(discord_user_id)
+            except Exception:
+                return set()
+        return {r.id for r in member.roles}
+
     async def can_view_log(self, discord_user_id: int, log_doc: dict) -> bool:
         cfg = await self.get_config()
-        guild_id_raw = os.getenv("GUILD_ID")
-        guild = (
-            self.bot.get_guild(int(guild_id_raw))
-            if guild_id_raw and guild_id_raw.isdigit()
-            else None
-        )
-        member = guild.get_member(discord_user_id) if guild else None
-        member_roles = {r.id for r in member.roles} if member else set()
+        member_roles = await self.get_member_roles(discord_user_id)
 
         cat_key = self.extract_category_key(log_doc)
         locks = cfg.get("category_locks", {})
@@ -337,11 +346,9 @@ class CustomLogviewer(commands.Cog):
         esc_title = html.escape(title)
         if user:
             username = html.escape(user.get("global_name") or user.get("username") or "Staff")
-            uid = html.escape(str(user.get("id", "")))
             nav_right = (
                 f'<div class="user-pill"><span class="dot"></span>'
                 f"<span>{username}</span>"
-                f'<span class="uid">({uid})</span>'
                 f'<a class="ghost-btn" href="/logout">Logout</a></div>'
             )
         else:
