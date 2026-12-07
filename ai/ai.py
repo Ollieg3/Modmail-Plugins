@@ -159,6 +159,57 @@ class AITickets(commands.Cog):
         self._mod_active_channels = set()
         self._greeted_channels = set()
 
+    # -------------------- CORE PERMISSIONS CHECK --------------------
+
+    async def _has_bot_permission(self, ctx) -> bool:
+        if await self.bot.is_owner(ctx.author):
+            return True
+
+        # Check Modmail core permission helpers if exposed by the bot instance
+        for attr_name in ("permission_check", "check_permissions", "has_permission"):
+            fn = getattr(self.bot, attr_name, None)
+            if callable(fn):
+                try:
+                    res = fn(ctx)
+                    if asyncio.iscoroutine(res):
+                        res = await res
+                    if res:
+                        return True
+                except TypeError:
+                    try:
+                        res = fn(ctx.author, ctx.command)
+                        if asyncio.iscoroutine(res):
+                            res = await res
+                        if res:
+                            return True
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        # Check Modmail core admin/mod role IDs or level mappings if present
+        perms = getattr(ctx.author, "guild_permissions", None) or getattr(ctx.author, "resolved_permissions", None)
+        if perms and perms.administrator:
+            return True
+
+        author_roles = {r.id for r in getattr(ctx.author, "roles", [])}
+        for role_attr in ("mod_roles", "admin_roles", "level_permissions"):
+            val = getattr(self.bot, role_attr, None)
+            if isinstance(val, dict):
+                for level, targets in val.items():
+                    if str(level).lower() in ("admin", "administrator", "owner", "moderator", "mod", "3", "4"):
+                        if isinstance(targets, (set, list, tuple)) and author_roles.intersection(targets):
+                            return True
+            elif isinstance(val, (set, list, tuple)) and author_roles.intersection(val):
+                return True
+
+        return False
+
+    async def cog_check(self, ctx) -> bool:
+        if ctx.cog is self:
+            return await self._has_bot_permission(ctx)
+        return True
+
     # -------------------- DATABASE HELPERS --------------------
 
     async def _get_settings(self) -> dict:
@@ -624,7 +675,6 @@ class AITickets(commands.Cog):
     # -------------------- STAFF COMMANDS --------------------
 
     @commands.group(name="aiticket", aliases=["ai"], invoke_without_command=True)
-    @commands.has_permissions(manage_messages=True)
     async def aiticket(self, ctx):
         """Show AI status and all Discord configuration commands."""
         enabled = await self._is_enabled()
@@ -653,7 +703,6 @@ class AITickets(commands.Cog):
         )
 
     @aiticket.command(name="teach")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_teach(self, ctx, *, instruction: str):
         """Teach facts, rules, tone, greetings, or workflow routes in flexible natural language."""
         if not self.client:
@@ -672,7 +721,6 @@ class AITickets(commands.Cog):
 
         summaries = []
 
-        # 1. Greeting settings / behavior
         greeting_cfg = parsed.get("greeting")
         if isinstance(greeting_cfg, dict) and greeting_cfg.get("set"):
             updates = {}
@@ -692,7 +740,6 @@ class AITickets(commands.Cog):
             if updates:
                 await self._update_settings(updates)
 
-        # 2. Workflow routes (supports one or multiple routes)
         raw_routes = parsed.get("routes")
         if isinstance(raw_routes, list) and raw_routes:
             routes = await self._get_routes()
@@ -734,7 +781,6 @@ class AITickets(commands.Cog):
                 )
             await self._save_routes(routes)
 
-        # 3. Facts / rules / tone / general instructions
         raw_facts = parsed.get("facts")
         facts_list = [str(f).strip() for f in raw_facts if f and str(f).strip()] if isinstance(raw_facts, list) else []
         if not summaries and not facts_list:
@@ -747,7 +793,6 @@ class AITickets(commands.Cog):
         await ctx.send("✅ **Updated Knowledge & Behavior:**\n" + "\n".join(summaries)[:1900])
 
     @aiticket.command(name="greeting")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_greeting(self, ctx, name: str = None):
         if not name:
             current = await self._get_greeting_snippet()
@@ -772,26 +817,22 @@ class AITickets(commands.Cog):
         await ctx.send(f"✅ New-ticket auto-greeting set to **`{clean}`** ({status})")
 
     @aiticket.command(name="toggle")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_toggle(self, ctx):
         new_state = not await self._is_enabled()
         await self._update_settings({"enabled": new_state})
         await ctx.send(f"Support Auto-Responder is now **{'ON' if new_state else 'OFF'}**.")
 
     @aiticket.command(name="on", aliases=["enable"])
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_on(self, ctx):
         await self._update_settings({"enabled": True})
         await ctx.send("Support Auto-Responder is now **ON**.")
 
     @aiticket.command(name="off", aliases=["disable"])
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_off(self, ctx):
         await self._update_settings({"enabled": False})
         await ctx.send("Support Auto-Responder is now **OFF**.")
 
     @aiticket.command(name="info")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_info(self, ctx, *, text: str = None):
         if not text:
             current = await self._get_server_info()
@@ -804,7 +845,6 @@ class AITickets(commands.Cog):
         await ctx.send("✅ Updated base server/game info & rules in database!")
 
     @aiticket.command(name="ping")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_ping(self, ctx, role_id: str = None):
         if not role_id:
             current = await self._get_handoff_ping()
@@ -823,7 +863,6 @@ class AITickets(commands.Cog):
         await ctx.send(f"✅ Default staff escalation ping set to {ping_str}.")
 
     @aiticket.group(name="route", aliases=["routes"], invoke_without_command=True)
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_route(self, ctx):
         routes = await self._get_routes()
         if not routes:
@@ -852,7 +891,6 @@ class AITickets(commands.Cog):
         await ctx.send("**Configured Workflow Routes:**\n" + "\n".join(lines)[:1900])
 
     @aiticket_route.command(name="remove", aliases=["delete", "del"])
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_route_remove(self, ctx, name: str):
         key = name.lower().strip()
         routes = await self._get_routes()
@@ -864,7 +902,6 @@ class AITickets(commands.Cog):
         await ctx.send(f"🗑️ Removed workflow route **`{key}`**.")
 
     @aiticket.command(name="learn")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_learn(self, ctx):
         if not self.client:
             await ctx.send("⚠️ `GROQ_API_KEY` is not configured.")
@@ -886,14 +923,12 @@ class AITickets(commands.Cog):
         await ctx.send(f"🧠 Learned from this ticket and saved:\n> {learned}")
 
     @aiticket.command(name="autolearn")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_autolearn(self, ctx):
         new_state = not await self._is_autolearn_enabled()
         await self._update_settings({"autolearn": new_state})
         await ctx.send(f"Auto-Learn on ticket close is now **{'ON' if new_state else 'OFF'}**.")
 
     @aiticket.command(name="memory", aliases=["list"])
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_memory(self, ctx):
         items = await self._get_learned_items()
         if not items:
@@ -904,7 +939,6 @@ class AITickets(commands.Cog):
         await ctx.send(f"**Learned Knowledge ({len(items)}):**\n{text[:1900]}")
 
     @aiticket.command(name="forget", aliases=["delete", "remove"])
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_forget(self, ctx, index: int):
         removed = await self._remove_learned_item(index)
         if not removed:
@@ -913,7 +947,6 @@ class AITickets(commands.Cog):
         await ctx.send(f"🗑️ Removed item **#{index}**:\n> {removed}")
 
     @aiticket.command(name="model")
-    @commands.has_permissions(manage_messages=True)
     async def aiticket_model(self, ctx, model_name: str = None):
         if not model_name:
             current = await self._get_model() if self.client else "N/A"
