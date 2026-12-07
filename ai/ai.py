@@ -588,71 +588,6 @@ class AITickets(commands.Cog):
             pass
         return {"route": "none", "needs_staff": False, "reply": raw_text.strip()}
 
-    async def _append_modmail_log(self, thread, message_id: int, content: str, author=None) -> None:
-        """Record AI replies in Modmail's Logviewer as 'AUTO' while keeping user DMs as 'Support Team'."""
-        base_author = author or getattr(thread.channel.guild, "me", None) or self.bot.user
-        now_iso = datetime.now(timezone.utc).isoformat()
-
-        class _AutoLogAuthor:
-            def __init__(self, ref):
-                self.id = getattr(ref, "id", 0)
-                self.name = "AUTO"
-                self.display_name = "AUTO"
-                self.discriminator = getattr(ref, "discriminator", "0000")
-                self.display_avatar = getattr(ref, "display_avatar", None)
-                self.avatar_url = str(getattr(self.display_avatar, "url", "")) if self.display_avatar else ""
-                self.bot = True
-
-        auto_author = _AutoLogAuthor(base_author)
-
-        # 1. Try native thread logging helpers if present on this Modmail fork
-        for method_name in ("append_log", "log_message", "add_log"):
-            fn = getattr(thread, method_name, None)
-            if callable(fn):
-                try:
-                    res = fn(content, author=auto_author, message_id=message_id)
-                    if asyncio.iscoroutine(res):
-                        await res
-                    return
-                except TypeError:
-                    try:
-                        res = fn(content)
-                        if asyncio.iscoroutine(res):
-                            await res
-                        return
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-
-        # 2. Fallback: write directly to Modmail's logs collection in kyb3r/modmail schema
-        api_logs = getattr(getattr(self.bot, "api", None), "logs", None)
-        db_logs = getattr(getattr(self.bot, "db", None), "logs", None)
-        logs_coll = api_logs if api_logs is not None else db_logs
-        thread_id = getattr(thread, "id", None) or getattr(thread, "_id", None)
-        if logs_coll is not None and thread_id is not None:
-            log_entry = {
-                "timestamp": now_iso,
-                "message_id": str(message_id),
-                "author": {
-                    "id": str(auto_author.id),
-                    "name": "AUTO",
-                    "discriminator": auto_author.discriminator,
-                    "avatar_url": auto_author.avatar_url,
-                    "mod": True,
-                },
-                "content": content,
-                "type": "thread_message",
-                "attachments": [],
-            }
-            try:
-                await logs_coll.update_one(
-                    {"_id": str(thread_id)},
-                    {"$push": {"messages": log_entry}},
-                )
-            except Exception:
-                pass
-
     async def _send_dm_and_log(self, thread, text: str, log_title: str, color: discord.Color, footer: str = None, ping: str = None) -> None:
         # Move any <@&role_id> out of DM text so users never see "@unknown-role"
         role_mentions = re.findall(r"<@&\d+>", text)
@@ -667,37 +602,39 @@ class AITickets(commands.Cog):
                 await thread.channel.send(content=combined_ping)
             return
 
+        guild = getattr(thread.channel, "guild", None)
+        bot_member = getattr(guild, "me", None) or self.bot.user
+
+        ref_msg = None
+        try:
+            async for m in thread.channel.history(limit=5):
+                ref_msg = m
+                break
+        except Exception:
+            pass
+
+        if ref_msg is not None and hasattr(thread, "reply"):
+            fake_msg = copy.copy(ref_msg)
+            fake_msg.content = trimmed
+            fake_msg.author = bot_member
+            fake_msg.attachments = []
+            fake_msg.stickers = []
+            await thread.reply(fake_msg)
+            if combined_ping:
+                await thread.channel.send(content=combined_ping)
+            return
+
+        # Fallback if thread.reply is unavailable
         now = datetime.now(timezone.utc)
         mod_color = getattr(self.bot, "mod_color", discord.Color.blurple())
-        guild_icon = (
-            thread.channel.guild.icon.url
-            if getattr(thread.channel, "guild", None) and thread.channel.guild.icon
-            else None
-        )
+        user_embed = discord.Embed(description=trimmed, color=mod_color, timestamp=now)
+        user_embed.set_author(name="Support Team")
+        await thread.recipient.send(embed=user_embed)
 
-        user_embed = discord.Embed(
-            description=trimmed,
-            color=mod_color,
-            timestamp=now,
-        )
-        if guild_icon:
-            user_embed.set_author(name="Support Team", icon_url=guild_icon)
-        else:
-            user_embed.set_author(name="Support Team")
-
-        dm_msg = await thread.recipient.send(embed=user_embed)
-
-        log_embed = discord.Embed(
-            title=log_title,
-            description=trimmed,
-            color=color,
-            timestamp=now,
-        )
+        log_embed = discord.Embed(title=log_title, description=trimmed, color=color, timestamp=now)
         if footer:
             log_embed.set_footer(text=footer)
-
-        chan_msg = await thread.channel.send(content=combined_ping, embed=log_embed)
-        await self._append_modmail_log(thread, getattr(chan_msg, "id", dm_msg.id), trimmed)
+        await thread.channel.send(content=combined_ping, embed=log_embed)
 
     async def _deliver_reply(self, thread, decision: dict, routes: dict) -> None:
         route_key = decision.get("route", "none")
@@ -1198,7 +1135,10 @@ class AITickets(commands.Cog):
     @commands.Cog.listener()
     async def on_thread_reply(self, thread, from_mod, message, anonymous, plain):
         if from_mod:
-            self._mod_active_channels.add(thread.channel.id)
+            # Ignore replies sent by the bot itself so multi-step AI flows stay active
+            author_id = getattr(getattr(message, "author", None), "id", None)
+            if author_id != getattr(self.bot.user, "id", None):
+                self._mod_active_channels.add(thread.channel.id)
             return
         if message:
             self._queue_user_message(thread, message.content or "")
