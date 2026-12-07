@@ -204,7 +204,6 @@ class AISupport(commands.Cog):
             return None
 
     async def _get_modmail_thread_for_channel(self, channel):
-        """Resolves a Modmail Thread object from a ticket channel if available."""
         threads_cog = self.bot.get_cog("Threads")
         if threads_cog and hasattr(threads_cog, "convert"):
             try:
@@ -222,13 +221,60 @@ class AISupport(commands.Cog):
                 pass
         return None
 
-    async def _send_ticket_reply(self, channel, thread, text: str):
-        if thread and hasattr(thread, "reply"):
+    async def _resolve_recipient_user(self, channel, thread, fallback_message=None):
+        recipient = getattr(thread, "recipient", None)
+        if recipient and hasattr(recipient, "send"):
+            return recipient
+
+        recipient_id = getattr(thread, "id", None)
+        if not recipient_id and channel:
             try:
-                await thread.reply(text)
-                return True
+                async for msg in channel.history(limit=10):
+                    for emb in getattr(msg, "embeds", []) or []:
+                        text_blobs = [
+                            getattr(emb, "description", "") or "",
+                            getattr(getattr(emb, "footer", None), "text", "") or "",
+                        ]
+                        for f in getattr(emb, "fields", []) or []:
+                            text_blobs.append(getattr(f, "value", "") or "")
+                        joined = " ".join(text_blobs)
+                        m = re.search(r"\b(\d{17,20})\b", joined)
+                        if m:
+                            recipient_id = int(m.group(1))
+                            break
+                    if recipient_id:
+                        break
             except Exception:
                 pass
+
+        if recipient_id:
+            user = self.bot.get_user(int(recipient_id))
+            if user:
+                return user
+            try:
+                return await self.bot.fetch_user(int(recipient_id))
+            except Exception:
+                pass
+
+        if fallback_message and getattr(fallback_message, "author", None) and not fallback_message.author.bot:
+            return fallback_message.author
+        return None
+
+    async def _send_ticket_reply(self, channel, thread, text: str, fallback_message=None):
+        recipient = await self._resolve_recipient_user(channel, thread, fallback_message=fallback_message)
+        if recipient and hasattr(recipient, "send"):
+            await recipient.send(text)
+            if channel:
+                try:
+                    await channel.send(f"**AI Reply (sent to {recipient}):** {text}")
+                except Exception:
+                    pass
+            return True
+
+        if thread and hasattr(thread, "reply"):
+            await thread.reply(text)
+            return True
+
         await channel.send(text)
         return True
 
@@ -287,19 +333,11 @@ class AISupport(commands.Cog):
         user_text = (message.content or "").strip()
 
         if is_opening and _is_greeting_only(user_text):
-            try:
-                await self._send_ticket_reply(
-                    channel,
-                    thread,
-                    "Hello! How can we help you today? Feel free to share your question or let us know if you'd like to speak with staff.",
-                )
-                await self.threads_coll.update_one(
-                    {"_id": tid},
-                    {"$set": {"human_takeover": False, "awaiting_topic": True}},
-                    upsert=True,
-                )
-            except Exception:
-                pass
+            await self.threads_coll.update_one(
+                {"_id": tid},
+                {"$set": {"human_takeover": False, "awaiting_topic": True}},
+                upsert=True,
+            )
             return
 
         if not user_text:
@@ -318,6 +356,7 @@ class AISupport(commands.Cog):
                     channel,
                     thread,
                     "Got it—glad that helped! If anything else comes up, just reply here. Otherwise, a staff member will wrap this up shortly.",
+                    fallback_message=message,
                 )
                 await self.threads_coll.update_one(
                     {"_id": tid},
@@ -385,7 +424,7 @@ class AISupport(commands.Cog):
             return
 
         try:
-            await self._send_ticket_reply(channel, thread, answer)
+            await self._send_ticket_reply(channel, thread, answer, fallback_message=message)
             await self.threads_coll.update_one(
                 {"_id": tid},
                 {"$set": {"human_takeover": False, "answered_once": True, "awaiting_topic": False}},
@@ -533,7 +572,6 @@ class AISupport(commands.Cog):
         if any(message.content.startswith(p) for p in prefixes if p):
             return
 
-        # 1. Training channel handling
         if self.training_channel_id and message.channel.id == self.training_channel_id:
             if not await self._is_enabled():
                 return
@@ -619,14 +657,12 @@ class AISupport(commands.Cog):
                 await message.channel.send(data.get("summary") or "No rule change made.")
             return
 
-        # 2. Ticket channel handling (works in Modmail v4 ticket channels)
         thread = await self._get_modmail_thread_for_channel(message.channel)
         if not thread:
             return
 
-        # If a human staff member (not recipient) posts in the ticket channel, pause AI
-        recipient_id = getattr(getattr(thread, "recipient", None), "id", None)
-        if recipient_id and message.author.id != recipient_id:
+        recipient = await self._resolve_recipient_user(message.channel, thread, fallback_message=message)
+        if recipient and message.author.id != getattr(recipient, "id", None):
             await self.threads_coll.update_one(
                 {"_id": str(thread.id)},
                 {"$set": {"human_takeover": True, "handoff_reason": "staff replied"}},
