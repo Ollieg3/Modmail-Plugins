@@ -149,7 +149,6 @@ class AISupport(commands.Cog):
         user_prompt: str,
         max_tokens: int = 500,
     ) -> tuple[str | None, str | None]:
-        """Retries transient 503/429 errors and falls back to FALLBACK_MODEL if overloaded."""
         if not self.api_key:
             return None, "GEMINI_API_KEY is not set"
 
@@ -204,51 +203,83 @@ class AISupport(commands.Cog):
         except Exception:
             return None
 
-    async def _ask_training_question(self, thread, question: str):
+    async def _get_modmail_thread_for_channel(self, channel):
+        """Resolves a Modmail Thread object from a ticket channel if available."""
+        threads_cog = self.bot.get_cog("Threads")
+        if threads_cog and hasattr(threads_cog, "convert"):
+            try:
+                t = await threads_cog.convert(channel)
+                if t:
+                    return t
+            except Exception:
+                pass
+        if hasattr(self.bot, "threads") and hasattr(self.bot.threads, "find"):
+            try:
+                t = await self.bot.threads.find(channel=channel)
+                if t:
+                    return t
+            except Exception:
+                pass
+        return None
+
+    async def _send_ticket_reply(self, channel, thread, text: str):
+        if thread and hasattr(thread, "reply"):
+            try:
+                await thread.reply(text)
+                return True
+            except Exception:
+                pass
+        await channel.send(text)
+        return True
+
+    async def _ask_training_question(self, thread_id_str: str, channel_name: str, question: str):
         t_ch = await self._get_training_channel()
         if not t_ch or not question:
             return
-        tid = str(thread.id)
-        ch_name = getattr(getattr(thread, "channel", None), "name", tid)
         try:
             prompt_msg = await t_ch.send(
-                f"**Question from ticket `{ch_name}` (`{tid}`):**\n"
+                f"**Question from ticket `{channel_name}` (`{thread_id_str}`):**\n"
                 f"{question}\n"
                 f"*Reply to this message with the policy/answer so I know for next time.*"
             )
             await self.pending_coll.insert_one({
                 "prompt_message_id": prompt_msg.id,
-                "thread_id": tid,
+                "thread_id": thread_id_str,
                 "question": question,
             })
         except Exception:
             pass
 
-    async def _handoff_to_staff(self, thread, reason: str, training_question: str | None = None):
-        """Marks thread as human-handled, pings staff, and asks #ai-training if a question applies."""
-        tid = str(thread.id)
+    async def _handoff_to_staff(
+        self,
+        channel,
+        thread_id_str: str,
+        reason: str,
+        training_question: str | None = None,
+    ):
         await self.threads_coll.update_one(
-            {"_id": tid},
+            {"_id": thread_id_str},
             {"$set": {"human_takeover": True, "handoff_reason": reason}},
             upsert=True,
         )
 
         ping = f"<@&{self.staff_role_id}> " if self.staff_role_id else ""
-        note = f"{ping}Handing over to staff ({reason}). AI is now paused on this thread."
         try:
-            if getattr(thread, "channel", None):
-                await thread.channel.send(note)
+            await channel.send(
+                f"{ping}Handing over to staff ({reason}). AI is now paused on this ticket."
+            )
         except Exception:
             pass
 
         if training_question:
-            await self._ask_training_question(thread, training_question)
+            ch_name = getattr(channel, "name", thread_id_str)
+            await self._ask_training_question(thread_id_str, ch_name, training_question)
 
-    async def _handle_ticket_message(self, thread, message, is_opening: bool = False):
+    async def _handle_ticket_message(self, channel, message, thread=None, is_opening: bool = False):
         if not await self._is_enabled():
             return
 
-        tid = str(thread.id)
+        tid = str(getattr(thread, "id", None) or channel.id)
         state = await self.threads_coll.find_one({"_id": tid}) or {}
         if state.get("human_takeover"):
             return
@@ -257,8 +288,10 @@ class AISupport(commands.Cog):
 
         if is_opening and _is_greeting_only(user_text):
             try:
-                await thread.reply(
-                    "Hello! How can we help you today? Feel free to share your question or let us know if you'd like to speak with staff."
+                await self._send_ticket_reply(
+                    channel,
+                    thread,
+                    "Hello! How can we help you today? Feel free to share your question or let us know if you'd like to speak with staff.",
                 )
                 await self.threads_coll.update_one(
                     {"_id": tid},
@@ -276,13 +309,15 @@ class AISupport(commands.Cog):
             r"\b(human|staff|mod|moderator|admin|person|agent|support team)\b",
             user_text.lower(),
         ):
-            await self._handoff_to_staff(thread, "user requested human staff")
+            await self._handoff_to_staff(channel, tid, "user requested human staff")
             return
 
         if state.get("answered_once") and _is_done_message(user_text):
             try:
-                await thread.reply(
-                    "Got it—glad that helped! If anything else comes up, just reply here. Otherwise, a staff member will wrap this up shortly."
+                await self._send_ticket_reply(
+                    channel,
+                    thread,
+                    "Got it—glad that helped! If anything else comes up, just reply here. Otherwise, a staff member will wrap this up shortly.",
                 )
                 await self.threads_coll.update_one(
                     {"_id": tid},
@@ -313,13 +348,14 @@ class AISupport(commands.Cog):
         )
 
         if err or not reply_text:
-            await self._handoff_to_staff(thread, f"AI unavailable ({err})")
+            await self._handoff_to_staff(channel, tid, f"AI unavailable ({err})")
             return
 
         parsed = _extract_json_object(reply_text)
         if not parsed:
             await self._handoff_to_staff(
-                thread,
+                channel,
+                tid,
                 "could not parse AI response",
                 training_question=f'A user asked: "{user_text[:220]}" — how should staff answer or handle this?',
             )
@@ -331,7 +367,8 @@ class AISupport(commands.Cog):
                 or f'A user asked: "{user_text[:220]}" — what is our policy/answer for this?'
             ).strip()
             await self._handoff_to_staff(
-                thread,
+                channel,
+                tid,
                 parsed.get("reason") or "needs human review",
                 training_question=q,
             )
@@ -340,29 +377,31 @@ class AISupport(commands.Cog):
         answer = (parsed.get("reply") or "").strip()
         if not answer:
             await self._handoff_to_staff(
-                thread,
+                channel,
+                tid,
                 "empty AI answer",
                 training_question=f'A user asked: "{user_text[:220]}" — what should the response be?',
             )
             return
 
         try:
-            await thread.reply(answer)
+            await self._send_ticket_reply(channel, thread, answer)
             await self.threads_coll.update_one(
                 {"_id": tid},
                 {"$set": {"human_takeover": False, "answered_once": True, "awaiting_topic": False}},
                 upsert=True,
             )
         except Exception:
-            await self._handoff_to_staff(thread, "failed to send thread reply")
+            await self._handoff_to_staff(channel, tid, "failed to send thread reply")
 
     @commands.Cog.listener()
     async def on_thread_ready(self, thread, *args, **kwargs):
         initial_message = kwargs.get("initial_message")
         if initial_message is None and len(args) >= 3:
             initial_message = args[2]
-        if initial_message and not getattr(initial_message.author, "bot", False):
-            await self._handle_ticket_message(thread, initial_message, is_opening=True)
+        channel = getattr(thread, "channel", None)
+        if channel and initial_message and not getattr(initial_message.author, "bot", False):
+            await self._handle_ticket_message(channel, initial_message, thread=thread, is_opening=True)
 
     @commands.Cog.listener()
     async def on_thread_reply(self, thread, *args, **kwargs):
@@ -382,7 +421,9 @@ class AISupport(commands.Cog):
                 upsert=True,
             )
             return
-        await self._handle_ticket_message(thread, message, is_opening=False)
+        channel = getattr(thread, "channel", None)
+        if channel:
+            await self._handle_ticket_message(channel, message, thread=thread, is_opening=False)
 
     @commands.Cog.listener()
     async def on_thread_close(self, thread, *args, **kwargs):
@@ -483,9 +524,7 @@ class AISupport(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if getattr(message.author, "bot", False):
-            return
-        if not self.training_channel_id or message.channel.id != self.training_channel_id:
+        if getattr(message.author, "bot", False) or not getattr(message, "guild", None):
             return
 
         prefixes = await self.bot.get_prefix(message)
@@ -494,88 +533,108 @@ class AISupport(commands.Cog):
         if any(message.content.startswith(p) for p in prefixes if p):
             return
 
-        if not await self._is_enabled():
-            return
+        # 1. Training channel handling
+        if self.training_channel_id and message.channel.id == self.training_channel_id:
+            if not await self._is_enabled():
+                return
 
-        ref_id = getattr(getattr(message, "reference", None), "message_id", None)
-        pending_q = None
-        if ref_id:
-            pending_q = await self.pending_coll.find_one({"prompt_message_id": ref_id})
+            ref_id = getattr(getattr(message, "reference", None), "message_id", None)
+            pending_q = None
+            if ref_id:
+                pending_q = await self.pending_coll.find_one({"prompt_message_id": ref_id})
 
-        existing_rules = await self._get_rules()
-        rules_json = json.dumps(
-            [
-                {
-                    "id": str(r["_id"]),
-                    "topic": r.get("topic", ""),
-                    "content": r.get("content", ""),
-                }
-                for r in existing_rules
-            ],
-            default=str,
-        )
-
-        context_note = ""
-        if pending_q:
-            context_note = (
-                f"Staff is answering this question from a ticket: \"{pending_q.get('question', '')}\"\n"
+            existing_rules = await self._get_rules()
+            rules_json = json.dumps(
+                [
+                    {
+                        "id": str(r["_id"]),
+                        "topic": r.get("topic", ""),
+                        "content": r.get("content", ""),
+                    }
+                    for r in existing_rules
+                ],
+                default=str,
             )
 
-        train_prompt = (
-            "You manage a Discord Modmail support knowledge base from natural-language staff messages.\n"
-            f"{context_note}"
-            f"Current rules JSON: {rules_json}\n\n"
-            f"Staff message: \"{message.content.strip()}\"\n\n"
-            "Decide whether to ADD a new rule, UPDATE an existing rule (by id), or REMOVE an existing rule (by id).\n"
-            "Respond ONLY with valid JSON:\n"
-            '{"action": "add" | "update" | "remove" | "none", "id": null_or_id_str, "topic": "...", "content": "...", "summary": "what changed"}'
-        )
-
-        raw, err = await self._call_gemini(
-            system_instruction="Output only valid JSON.",
-            user_prompt=train_prompt,
-            max_tokens=350,
-        )
-        if err or not raw:
-            await message.channel.send(f"Couldn't process training update ({err}).")
-            return
-
-        data = _extract_json_object(raw)
-        if not data:
-            await message.channel.send("Couldn't parse the rule update.")
-            return
-
-        action = (data.get("action") or "none").lower()
-        if action == "add" and (data.get("content") or "").strip():
-            topic = str(data.get("topic") or "General").strip()[:80]
-            content = str(data.get("content")).strip()[:500]
-            await self.rules_coll.insert_one({"topic": topic, "content": content})
+            context_note = ""
             if pending_q:
-                await self.pending_coll.delete_one({"_id": pending_q["_id"]})
-            await message.channel.send(f"Added rule (**{topic}**): {content}")
-        elif action == "update" and data.get("id") and (data.get("content") or "").strip():
-            try:
-                oid = ObjectId(str(data["id"]))
-                update_fields = {"content": str(data["content"]).strip()[:500]}
-                if (data.get("topic") or "").strip():
-                    update_fields["topic"] = str(data["topic"]).strip()[:80]
-                await self.rules_coll.update_one({"_id": oid}, {"$set": update_fields})
-                await message.channel.send(
-                    f"Updated rule: {data.get('summary') or update_fields['content']}"
+                context_note = (
+                    f"Staff is answering this question from a ticket: \"{pending_q.get('question', '')}\"\n"
                 )
-            except Exception:
-                await message.channel.send("Couldn't match that rule ID to update.")
-        elif action == "remove" and data.get("id"):
-            try:
-                oid = ObjectId(str(data["id"]))
-                await self.rules_coll.delete_one({"_id": oid})
-                await message.channel.send(
-                    f"Removed rule: {data.get('summary') or data['id']}"
-                )
-            except Exception:
-                await message.channel.send("Couldn't match that rule ID to remove.")
-        else:
-            await message.channel.send(data.get("summary") or "No rule change made.")
+
+            train_prompt = (
+                "You manage a Discord Modmail support knowledge base from natural-language staff messages.\n"
+                f"{context_note}"
+                f"Current rules JSON: {rules_json}\n\n"
+                f"Staff message: \"{message.content.strip()}\"\n\n"
+                "Decide whether to ADD a new rule, UPDATE an existing rule (by id), or REMOVE an existing rule (by id).\n"
+                "Respond ONLY with valid JSON:\n"
+                '{"action": "add" | "update" | "remove" | "none", "id": null_or_id_str, "topic": "...", "content": "...", "summary": "what changed"}'
+            )
+
+            raw, err = await self._call_gemini(
+                system_instruction="Output only valid JSON.",
+                user_prompt=train_prompt,
+                max_tokens=350,
+            )
+            if err or not raw:
+                await message.channel.send(f"Couldn't process training update ({err}).")
+                return
+
+            data = _extract_json_object(raw)
+            if not data:
+                await message.channel.send("Couldn't parse the rule update.")
+                return
+
+            action = (data.get("action") or "none").lower()
+            if action == "add" and (data.get("content") or "").strip():
+                topic = str(data.get("topic") or "General").strip()[:80]
+                content = str(data.get("content")).strip()[:500]
+                await self.rules_coll.insert_one({"topic": topic, "content": content})
+                if pending_q:
+                    await self.pending_coll.delete_one({"_id": pending_q["_id"]})
+                await message.channel.send(f"Added rule (**{topic}**): {content}")
+            elif action == "update" and data.get("id") and (data.get("content") or "").strip():
+                try:
+                    oid = ObjectId(str(data["id"]))
+                    update_fields = {"content": str(data["content"]).strip()[:500]}
+                    if (data.get("topic") or "").strip():
+                        update_fields["topic"] = str(data["topic"]).strip()[:80]
+                    await self.rules_coll.update_one({"_id": oid}, {"$set": update_fields})
+                    await message.channel.send(
+                        f"Updated rule: {data.get('summary') or update_fields['content']}"
+                    )
+                except Exception:
+                    await message.channel.send("Couldn't match that rule ID to update.")
+            elif action == "remove" and data.get("id"):
+                try:
+                    oid = ObjectId(str(data["id"]))
+                    await self.rules_coll.delete_one({"_id": oid})
+                    await message.channel.send(
+                        f"Removed rule: {data.get('summary') or data['id']}"
+                    )
+                except Exception:
+                    await message.channel.send("Couldn't match that rule ID to remove.")
+            else:
+                await message.channel.send(data.get("summary") or "No rule change made.")
+            return
+
+        # 2. Ticket channel handling (works in Modmail v4 ticket channels)
+        thread = await self._get_modmail_thread_for_channel(message.channel)
+        if not thread:
+            return
+
+        # If a human staff member (not recipient) posts in the ticket channel, pause AI
+        recipient_id = getattr(getattr(thread, "recipient", None), "id", None)
+        if recipient_id and message.author.id != recipient_id:
+            await self.threads_coll.update_one(
+                {"_id": str(thread.id)},
+                {"$set": {"human_takeover": True, "handoff_reason": "staff replied"}},
+                upsert=True,
+            )
+            return
+
+        await self._handle_ticket_message(message.channel, message, thread=thread, is_opening=False)
 
     @commands.group(name="aisupport", invoke_without_command=True)
     @commands.is_owner()
@@ -624,11 +683,10 @@ class AISupport(commands.Cog):
     @aisupport.command(name="resume")
     @commands.is_owner()
     async def resume_thread(self, ctx):
-        if not getattr(ctx, "thread", None):
-            await ctx.send("Run this inside a ticket thread.")
-            return
+        thread = getattr(ctx, "thread", None) or await self._get_modmail_thread_for_channel(ctx.channel)
+        tid = str(getattr(thread, "id", None) or ctx.channel.id)
         await self.threads_coll.update_one(
-            {"_id": str(ctx.thread.id)},
+            {"_id": tid},
             {"$set": {"human_takeover": False}},
             upsert=True,
         )
