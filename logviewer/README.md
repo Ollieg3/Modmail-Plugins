@@ -4,7 +4,9 @@ A self-hosted Modmail logviewer plugin with Discord OAuth2 login, per-category r
 
 ---
 
+```text
 ?plugins add Ollieg3/Modmail-Plugins/logviewer
+```
 
 ---
 
@@ -39,10 +41,7 @@ OAUTH2_CLIENT_SECRET=your_discord_application_client_secret
 LOG_URL=[https://your-logviewer-domain.com](https://your-logviewer-domain.com)
 MODMAIL_GUILD_ID=your_staff_or_modmail_server_id
 GUILD_ID=your_main_server_id
-
-
-
-
+```
 
 ---
 
