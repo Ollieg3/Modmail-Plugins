@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import re
@@ -62,7 +63,7 @@ def _make_embed(title: str, description: str, color: int = EMBED_COLOR) -> disco
 
 
 class AISupport(commands.Cog):
-    """Formal-yet-friendly Modmail AI support cog with conversational #ai-training."""
+    """Formal-yet-friendly Modmail AI support cog using Modmail's reply & alias command flow."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -109,7 +110,7 @@ class AISupport(commands.Cog):
         system_instruction: str,
         user_prompt: str,
         max_tokens: int = 550,
-        temperature: float = 0.4,
+        temperature: float = 0.25,
     ) -> tuple[str | None, str | None, int | None]:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -150,7 +151,7 @@ class AISupport(commands.Cog):
         system_instruction: str,
         user_prompt: str,
         max_tokens: int = 550,
-        temperature: float = 0.4,
+        temperature: float = 0.25,
     ) -> tuple[str | None, str | None]:
         if not self.api_key:
             return None, "GROQ_API_KEY is not set"
@@ -232,7 +233,6 @@ class AISupport(commands.Cog):
             "role": role,
             "text": text[:600],
         })
-        # Keep only the most recent 30 turns
         total = await self.training_chat_coll.count_documents({})
         if total > 30:
             oldest = []
@@ -253,6 +253,15 @@ class AISupport(commands.Cog):
             return None
 
     async def _get_modmail_thread_for_channel(self, channel):
+        if not channel:
+            return None
+        if hasattr(self.bot, "threads") and hasattr(self.bot.threads, "find"):
+            try:
+                t = await self.bot.threads.find(channel=channel)
+                if t:
+                    return t
+            except Exception:
+                pass
         threads_cog = self.bot.get_cog("Threads")
         if threads_cog and hasattr(threads_cog, "convert"):
             try:
@@ -261,75 +270,100 @@ class AISupport(commands.Cog):
                     return t
             except Exception:
                 pass
-        if hasattr(self.bot, "threads") and hasattr(self.bot.threads, "find"):
-            try:
-                t = await self.bot.threads.find(channel=channel)
-                if t:
-                    return t
-            except Exception:
-                pass
         return None
 
-    async def _resolve_recipient_user(self, channel, thread, fallback_message=None):
-        recipient = getattr(thread, "recipient", None)
-        if recipient and hasattr(recipient, "send"):
-            return recipient
-
-        recipient_id = getattr(thread, "id", None)
-        if not recipient_id and channel:
+    async def _build_command_context(self, channel, base_message, content: str, actor=None):
+        """Builds a command Context in a ticket channel mirroring StickyPanel's invocation style."""
+        if not channel:
+            return None, None
+        msg = base_message
+        if msg is None:
             try:
-                async for msg in channel.history(limit=10):
-                    for emb in getattr(msg, "embeds", []) or []:
-                        text_blobs = [
-                            getattr(emb, "description", "") or "",
-                            getattr(getattr(emb, "footer", None), "text", "") or "",
-                        ]
-                        for f in getattr(emb, "fields", []) or []:
-                            text_blobs.append(getattr(f, "value", "") or "")
-                        joined = " ".join(text_blobs)
-                        m = re.search(r"\b(\d{17,20})\b", joined)
-                        if m:
-                            recipient_id = int(m.group(1))
-                            break
-                    if recipient_id:
-                        break
+                async for m in channel.history(limit=1):
+                    msg = m
+                    break
             except Exception:
-                pass
+                msg = None
+        if msg is None:
+            return None, None
 
-        if recipient_id:
-            user = self.bot.get_user(int(recipient_id))
-            if user:
-                return user
-            try:
-                return await self.bot.fetch_user(int(recipient_id))
-            except Exception:
-                pass
+        cloned = copy.copy(msg)
+        cloned.content = content
+        cloned.author = actor or self.bot.user
 
-        if fallback_message and getattr(fallback_message, "author", None) and not fallback_message.author.bot:
-            return fallback_message.author
-        return None
+        ctx = await self.bot.get_context(cloned)
+        ctx.author = actor or self.bot.user
+        return ctx, cloned
 
-    async def _send_ticket_reply(self, channel, thread, text: str, fallback_message=None):
-        user_embed = _make_embed("Support", text)
-        staff_embed = _make_embed("AI Reply", text)
+    async def _invoke_command_text(self, channel, base_message, full_text: str, actor=None) -> bool:
+        """Invokes a command/alias or snippet in `channel` using the same pattern as StickyPanel."""
+        ctx, cloned_msg = await self._build_command_context(channel, base_message, full_text, actor=actor)
+        if not ctx or not cloned_msg:
+            return False
 
-        recipient = await self._resolve_recipient_user(channel, thread, fallback_message=fallback_message)
-        if recipient and hasattr(recipient, "send"):
-            await recipient.send(embed=user_embed)
-            if channel:
+        if ctx.command:
+            await ctx.command.invoke(ctx)
+            return True
+
+        raw_name = full_text.lstrip("-!./?").strip().split()[0] if full_text.strip() else ""
+        if raw_name:
+            snippets_cog = self.bot.get_cog("Snippets")
+            if snippets_cog and hasattr(snippets_cog, "get_snippet") and hasattr(snippets_cog, "send_snippet"):
                 try:
-                    staff_embed.set_footer(text=f"Sent to {recipient}")
-                    await channel.send(embed=staff_embed)
+                    snippet = await snippets_cog.get_snippet(raw_name)
+                    if snippet:
+                        await snippets_cog.send_snippet(ctx, snippet)
+                        return True
                 except Exception:
                     pass
-            return True
 
-        if thread and hasattr(thread, "reply"):
-            await thread.reply(embed=user_embed)
-            return True
-
-        await channel.send(embed=user_embed)
+        await self.bot.process_commands(cloned_msg)
         return True
+
+    async def _send_ticket_reply(self, channel, thread, text: str, fallback_message=None):
+        """Sends a reply through Modmail's -reply command so the user receives it in DMs."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return False
+
+        reply_cmd = self.bot.get_command("reply")
+        if reply_cmd and channel:
+            try:
+                invoked = await self._invoke_command_text(
+                    channel,
+                    fallback_message,
+                    f"-reply {clean_text}",
+                    actor=getattr(fallback_message, "author", None) or self.bot.user,
+                )
+                if invoked:
+                    return True
+            except Exception as e:
+                print(f"[AISupport] -reply invoke failed, falling back to embed: {e}")
+
+        embed = _make_embed("Support", clean_text)
+        if thread and hasattr(thread, "reply"):
+            await thread.reply(embed=embed)
+            return True
+        if channel:
+            await channel.send(embed=embed)
+            return True
+        return False
+
+    async def _run_staff_alias(self, channel, alias_name: str, fallback_message=None) -> bool:
+        """Runs a staff routing/action alias (without leading '-') in the ticket channel."""
+        clean_alias = (alias_name or "").strip().lstrip("-").lower()
+        if not clean_alias or not channel:
+            return False
+        try:
+            return await self._invoke_command_text(
+                channel,
+                fallback_message,
+                f"-{clean_alias}",
+                actor=getattr(fallback_message, "author", None) or self.bot.user,
+            )
+        except Exception as e:
+            print(f"[AISupport] Error running alias '-{clean_alias}': {e}")
+            return False
 
     async def _ask_training_question(self, thread_id_str: str, channel_name: str, question: str):
         t_ch = await self._get_training_channel()
@@ -429,14 +463,14 @@ class AISupport(commands.Cog):
         system_prompt = (
             "You are a polite, warm, and helpful Modmail support assistant.\n"
             "Your tone should be formal enough to be respectful, clear, and dependable, yet friendly and approachable—never stiff, robotic, or overly casual.\n"
-            "Do not tack on robotic sign-offs like 'Is there anything else I can assist you with today?' on every reply.\n"
-            "Accuracy rules:\n"
-            "- Answer using ONLY facts, links, schedules, and policies supported by the STORED RULES & FAQS below.\n"
-            "- If a message builds naturally on recent messages in the ticket and is covered by the rules, answer smoothly.\n"
-            "- If the question is outside the stored rules/FAQs, requires staff judgment/action (such as appeals, reports, role/account changes, or staff applications), or you are unsure, "
-            "set \"escalate\": true, \"reply\": \"\", and write a clear, concise \"training_question\" asking how staff would like this handled.\n"
+            "Accuracy and rule-first priority:\n"
+            "- Check STORED RULES & FAQS first. If one or more stored rules explain how to answer or route the user, set \"escalate\": false and give a clear, accurate reply grounded strictly in those rules.\n"
+            "- If a stored rule specifies a staff routing/action alias for this topic (for example \"partners\"), put that alias name (without leading dash) in \"alias\"; otherwise set \"alias\": \"\".\n"
+            "- Never invent facts, links, times, or policies that are not in STORED RULES & FAQS.\n"
+            "- Only set \"escalate\": true when NO stored rule covers the request, or when the user asks for an individualized action/decision that isn't answered by a rule.\n"
+            "- When escalating, set \"reply\": \"\", \"alias\": \"\", and write a concise \"training_question\" explaining what the user asked.\n"
             "Respond ONLY with valid JSON:\n"
-            '{"escalate": false, "reply": "...", "reason": "...", "training_question": ""}\n\n'
+            '{"escalate": false, "reply": "...", "alias": "", "reason": "...", "training_question": ""}\n\n'
             f"STORED RULES & FAQS:\n{rules_text}"
         )
 
@@ -450,7 +484,7 @@ class AISupport(commands.Cog):
             system_instruction=system_prompt,
             user_prompt=user_prompt,
             max_tokens=450,
-            temperature=0.35,
+            temperature=0.25,
         )
 
         if err or not reply_text:
@@ -481,7 +515,8 @@ class AISupport(commands.Cog):
             return
 
         answer = (parsed.get("reply") or "").strip()
-        if not answer:
+        alias_name = (parsed.get("alias") or "").strip().lstrip("-")
+        if not answer and not alias_name:
             await self._handoff_to_staff(
                 channel,
                 tid,
@@ -491,7 +526,19 @@ class AISupport(commands.Cog):
             return
 
         try:
-            await self._send_ticket_reply(channel, thread, answer, fallback_message=message)
+            if answer:
+                await self._send_ticket_reply(channel, thread, answer, fallback_message=message)
+
+            if alias_name:
+                ran = await self._run_staff_alias(channel, alias_name, fallback_message=message)
+                if ran:
+                    await self.threads_coll.update_one(
+                        {"_id": tid},
+                        {"$set": {"human_takeover": True, "handoff_reason": f"routed via -{alias_name}"}},
+                        upsert=True,
+                    )
+                    return
+
             await self.threads_coll.update_one(
                 {"_id": tid},
                 {"$set": {"human_takeover": False, "answered_once": True, "awaiting_topic": False}},
@@ -649,7 +696,6 @@ class AISupport(commands.Cog):
         if any(message.content.startswith(p) for p in prefixes if p):
             return
 
-        # 1. Conversational #ai-training channel
         if self.training_channel_id and message.channel.id == self.training_channel_id:
             if not await self._is_enabled():
                 return
@@ -691,11 +737,10 @@ class AISupport(commands.Cog):
             convo_prompt = (
                 "You are having a natural, friendly, collaborative conversation with staff in #ai-training "
                 "about how to help users and what policies/FAQs to follow.\n"
-                "Talk like a helpful teammate—conversational, clear, and natural. Do NOT sound like a database log or "
-                "announce 'No rule change made' during normal chat.\n"
-                "Only perform a database rule change (add/update/remove) when staff clearly states or confirms a rule, "
-                "policy, answer, correction, or removal to apply. If they are just chatting, asking a question, "
-                "brainstorming, or saying thanks, set \"db_action\": \"none\" and reply naturally in \"reply\".\n\n"
+                "Talk like a helpful teammate—conversational, clear, and natural.\n"
+                "Whenever staff states a policy, rule, instruction, command/alias usage, or answer that should apply to future tickets "
+                "(or answers a ticket question), set \"db_action\": \"add\" (or \"update\" / \"remove\" if modifying/removing an existing rule by id) "
+                "and put the clean, accurate rule statement in \"content\". Only keep \"db_action\": \"none\" when staff is just chatting or asking a question.\n\n"
                 f"{context_note}"
                 f"Recent conversation:\n{history_text or '(none yet)'}\n\n"
                 f"Current stored rules JSON:\n{rules_json}\n\n"
@@ -708,7 +753,7 @@ class AISupport(commands.Cog):
                 system_instruction="Output only valid JSON.",
                 user_prompt=convo_prompt,
                 max_tokens=500,
-                temperature=0.45,
+                temperature=0.35,
             )
             if err or not raw:
                 await message.channel.send(
@@ -724,12 +769,14 @@ class AISupport(commands.Cog):
                 return
 
             db_action = (data.get("db_action") or "none").lower()
+            saved_note = ""
             if db_action == "add" and (data.get("content") or "").strip():
                 topic = str(data.get("topic") or "General").strip()[:80]
                 content = str(data.get("content")).strip()[:500]
                 await self.rules_coll.insert_one({"topic": topic, "content": content})
                 if pending_q:
                     await self.pending_coll.delete_one({"_id": pending_q["_id"]})
+                saved_note = f"\n\n*Saved rule ({topic}): {content}*"
             elif db_action == "update" and data.get("id") and (data.get("content") or "").strip():
                 try:
                     oid = ObjectId(str(data["id"]))
@@ -737,29 +784,34 @@ class AISupport(commands.Cog):
                     if (data.get("topic") or "").strip():
                         update_fields["topic"] = str(data["topic"]).strip()[:80]
                     await self.rules_coll.update_one({"_id": oid}, {"$set": update_fields})
+                    saved_note = f"\n\n*Updated rule: {update_fields['content']}*"
                 except Exception:
                     pass
             elif db_action == "remove" and data.get("id"):
                 try:
                     oid = ObjectId(str(data["id"]))
                     await self.rules_coll.delete_one({"_id": oid})
+                    saved_note = "\n\n*Removed rule.*"
                 except Exception:
                     pass
 
             reply_msg = (data.get("reply") or "").strip()
-            if reply_msg:
+            if reply_msg or saved_note:
+                final_text = f"{reply_msg}{saved_note}".strip()
                 await self._append_training_history("user", user_msg)
-                await self._append_training_history("assistant", reply_msg)
-                await message.channel.send(embed=_make_embed("AI Support", reply_msg))
+                await self._append_training_history("assistant", reply_msg or final_text)
+                await message.channel.send(embed=_make_embed("AI Support", final_text))
             return
 
-        # 2. Ticket channel handling
+        if getattr(message.author, "id", None) == getattr(self.bot.user, "id", None):
+            return
+
         thread = await self._get_modmail_thread_for_channel(message.channel)
         if not thread:
             return
 
-        recipient = await self._resolve_recipient_user(message.channel, thread, fallback_message=message)
-        if recipient and message.author.id != getattr(recipient, "id", None):
+        recipient_id = getattr(getattr(thread, "recipient", None), "id", None)
+        if recipient_id and message.author.id != recipient_id:
             await self.threads_coll.update_one(
                 {"_id": str(thread.id)},
                 {"$set": {"human_takeover": True, "handoff_reason": "staff replied"}},
@@ -776,9 +828,28 @@ class AISupport(commands.Cog):
         await ctx.send(
             embed=_make_embed(
                 "AI Support Commands",
-                "`enable` • `disable` • `status` • `rules` • `ingest <#channel> [limit]` • `resume`",
+                "`enable` • `disable` • `status` • `rules` • `teach <topic> | <rule>` • `ingest <#channel> [limit]` • `resume`",
             )
         )
+
+    @aisupport.command(name="teach")
+    @commands.is_owner()
+    async def teach_rule(self, ctx, *, text: str):
+        """Directly save a rule: -aisupport teach Partnership | Use alias 'partners'."""
+        if "|" in text:
+            topic, content = text.split("|", 1)
+            topic = topic.strip()[:80] or "General"
+            content = content.strip()[:500]
+        else:
+            topic = "General"
+            content = text.strip()[:500]
+
+        if not content:
+            await ctx.send(embed=_make_embed("Teach Rule", "Please provide a rule to save."))
+            return
+
+        await self.rules_coll.insert_one({"topic": topic, "content": content})
+        await ctx.send(embed=_make_embed(f"Saved Rule • {topic}", content))
 
     @aisupport.command(name="enable")
     @commands.is_owner()
@@ -815,7 +886,7 @@ class AISupport(commands.Cog):
             await ctx.send(
                 embed=_make_embed(
                     "Stored Rules",
-                    "No rules stored yet. Chat with me in `#ai-training` or run `-aisupport ingest #channel` to get started.",
+                    "No rules stored yet. Chat with me in `#ai-training`, run `-aisupport teach Topic | Rule`, or run `-aisupport ingest #channel`.",
                 )
             )
             return
