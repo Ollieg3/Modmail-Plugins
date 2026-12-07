@@ -1,7 +1,7 @@
 import os
 import sys
 import asyncio
-from types import SimpleNamespace
+from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
@@ -30,21 +30,6 @@ PREFERRED_MODEL_HINTS = (
     "llama-3.1-8b-instant",
     "llama",
 )
-
-
-def _make_reply_message(bot, channel, content: str):
-    """Build a message-compatible object with every attribute Modmail's thread.reply() reads."""
-    return SimpleNamespace(
-        id=0,
-        content=content,
-        author=bot.user,
-        channel=channel,
-        guild=getattr(channel, "guild", None),
-        attachments=[],
-        stickers=[],
-        embeds=[],
-        reference=None,
-    )
 
 
 class AITickets(commands.Cog):
@@ -201,6 +186,35 @@ class AITickets(commands.Cog):
 
         self._pending_tasks[chan_id] = asyncio.create_task(self._flush_after_delay(thread))
 
+    async def _deliver_reply(self, thread, reply_text: str) -> None:
+        """Send reply to the user's DM and log it in the Modmail thread channel."""
+        trimmed = reply_text[:1900]
+        now = datetime.now(timezone.utc)
+        mod_color = getattr(self.bot, "mod_color", discord.Color.blurple())
+
+        user_embed = discord.Embed(
+            description=trimmed,
+            color=mod_color,
+            timestamp=now,
+        )
+        if not self.anonymous_reply and self.bot.user:
+            user_embed.set_author(
+                name=f"AI Assistant ({self.bot.user.display_name})",
+                icon_url=self.bot.user.display_avatar.url,
+            )
+        else:
+            user_embed.set_author(name="AI Assistant")
+
+        await thread.recipient.send(embed=user_embed)
+
+        log_embed = discord.Embed(
+            title="AI Auto-Reply Sent",
+            description=trimmed,
+            color=discord.Color.green(),
+            timestamp=now,
+        )
+        await thread.channel.send(embed=log_embed)
+
     async def _flush_after_delay(self, thread) -> None:
         chan_id = thread.channel.id
         try:
@@ -235,25 +249,11 @@ class AITickets(commands.Cog):
             await thread.channel.send(f"⚠️ Groq auto-reply failed: `{exc}`")
             return
 
-        if not reply_text:
-            return
-
-        trimmed = reply_text[:1900]
-        fake_msg = _make_reply_message(self.bot, thread.channel, trimmed)
-        try:
-            await thread.reply(fake_msg, anonymous=self.anonymous_reply)
-        except Exception:
-            # Fallback if thread.reply() requires a real discord.Message
-            await thread.recipient.send(
-                embed=discord.Embed(description=trimmed, color=self.bot.mod_color)
-            )
-            await thread.channel.send(
-                embed=discord.Embed(
-                    title="AI Auto-Reply (Sent to User)",
-                    description=trimmed,
-                    color=discord.Color.green(),
-                )
-            )
+        if reply_text:
+            try:
+                await self._deliver_reply(thread, reply_text)
+            except Exception as exc:
+                await thread.channel.send(f"⚠️ Could not DM user AI reply: `{exc}`")
 
     @commands.group(name="aiticket", aliases=["ai"], invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
