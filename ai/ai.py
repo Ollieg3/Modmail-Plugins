@@ -589,9 +589,19 @@ class AITickets(commands.Cog):
         return {"route": "none", "needs_staff": False, "reply": raw_text.strip()}
 
     async def _send_dm_and_log(self, thread, text: str, log_title: str, color: discord.Color, footer: str = None, ping: str = None) -> None:
-        trimmed = self._clean_reply_text(text)[:1900]
+        # Move any <@&role_id> out of DM text so users never see "@unknown-role"
+        role_mentions = re.findall(r"<@&\d+>", text)
+        clean_dm_text = re.sub(r"\n?\s*<@&\d+>\s*\n?", "\n", text)
+        trimmed = self._clean_reply_text(clean_dm_text)[:1900]
+
+        extra_pings = " ".join(dict.fromkeys(role_mentions))
+        combined_ping = " ".join(p for p in (ping, extra_pings) if p).strip() or None
+
         if not trimmed:
+            if combined_ping:
+                await thread.channel.send(content=combined_ping)
             return
+
         now = datetime.now(timezone.utc)
         mod_color = getattr(self.bot, "mod_color", discord.Color.blurple())
         guild_icon = (
@@ -621,13 +631,14 @@ class AITickets(commands.Cog):
         if footer:
             log_embed.set_footer(text=footer)
 
-        await thread.channel.send(content=ping, embed=log_embed)
+        await thread.channel.send(content=combined_ping, embed=log_embed)
 
     async def _deliver_reply(self, thread, decision: dict, routes: dict) -> None:
         route_key = decision.get("route", "none")
         route_cfg = routes.get(route_key)
         needs_staff = bool(decision.get("needs_staff", False))
         reply_text = decision.get("reply", "")
+        reply_messages = [reply_text] if reply_text else []
 
         used_actions = []
         moved_cat_name = None
@@ -656,17 +667,15 @@ class AITickets(commands.Cog):
                     dm_replies.append(self._substitute_thread_vars(raw_val, thread))
                     used_actions.append(f"Snippet: `{action_name}`")
                 else:
-                    # Fallback: try invoking as a direct Modmail command if it exists on the bot
                     cmd_obj = self.bot.get_command(action_name)
                     if cmd_obj is not None:
                         await self._invoke_modmail_command(thread, f"{self.bot.prefix}{action_name}")
                         used_actions.append(f"Cmd: `{action_name}`")
 
             if dm_replies:
-                reply_text = "\n\n".join(dm_replies)
+                reply_messages = dm_replies
             elif action_names and used_actions:
-                # Command-only route (e.g. -exec) with no DM reply alias
-                reply_text = ""
+                reply_messages = []
 
             cat_id = route_cfg.get("category_id")
             if cat_id:
@@ -687,7 +696,7 @@ class AITickets(commands.Cog):
             if default_ping:
                 ping_text = default_ping
 
-        if not reply_text:
+        if not reply_messages:
             if ping_text or moved_cat_name or used_actions:
                 status_bits = []
                 if route_cfg:
@@ -715,14 +724,15 @@ class AITickets(commands.Cog):
             if (route_cfg and route_cfg.get("handoff", True))
             else ("Support Team Auto-Reply (Routed)" if route_cfg else ("Support Team Auto-Reply (Needs Staff)" if needs_staff else "Support Team Auto-Reply Sent"))
         )
-        await self._send_dm_and_log(
-            thread=thread,
-            text=reply_text,
-            log_title=title,
-            color=discord.Color.orange() if needs_staff else discord.Color.green(),
-            footer=" • ".join(status_bits) if status_bits else None,
-            ping=ping_text,
-        )
+        for idx, msg_text in enumerate(reply_messages):
+            await self._send_dm_and_log(
+                thread=thread,
+                text=msg_text,
+                log_title=title,
+                color=discord.Color.orange() if needs_staff else discord.Color.green(),
+                footer=(" • ".join(status_bits) if status_bits else None) if idx == 0 else None,
+                ping=ping_text if idx == 0 else None,
+            )
 
     async def _flush_after_delay(self, thread) -> None:
         chan_id = thread.channel.id
