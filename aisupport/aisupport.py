@@ -1,11 +1,14 @@
+import asyncio
 import json
 import os
 import re
 import aiohttp
+from bson import ObjectId
 from discord.ext import commands
 
 
 DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
 TRAINING_CHANNEL_ID = 1579471752445165729
 STAFF_ROLE_ID = 1160260964545994762
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -36,9 +39,13 @@ class AISupport(commands.Cog):
         self.rules_coll = self.db["ai_support_rules"]
         self.threads_coll = self.db["ai_support_threads"]
         self.pending_coll = self.db["ai_support_pending"]
+        self.settings_coll = self.db["ai_support_settings"]
 
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.model = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+        self.fallback_model = (
+            os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL).strip() or FALLBACK_MODEL
+        )
         self.training_channel_id = TRAINING_CHANNEL_ID
         self.staff_role_id = STAFF_ROLE_ID
 
@@ -51,17 +58,27 @@ class AISupport(commands.Cog):
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
 
-    async def _call_gemini(
+    async def _is_enabled(self) -> bool:
+        doc = await self.settings_coll.find_one({"_id": "config"})
+        if not doc:
+            return True
+        return bool(doc.get("enabled", True))
+
+    async def _set_enabled(self, enabled: bool):
+        await self.settings_coll.update_one(
+            {"_id": "config"},
+            {"$set": {"enabled": bool(enabled)}},
+            upsert=True,
+        )
+
+    async def _call_single_model(
         self,
+        model_name: str,
         system_instruction: str,
         user_prompt: str,
         max_tokens: int = 500,
-    ) -> tuple[str | None, str | None]:
-        """Returns (text, error_reason). If rate-limited or errored, text is None."""
-        if not self.api_key:
-            return None, "GEMINI_API_KEY is not set"
-
-        url = f"{GEMINI_BASE_URL}/{self.model}:generateContent"
+    ) -> tuple[str | None, str | None, int | None]:
+        url = f"{GEMINI_BASE_URL}/{model_name}:generateContent"
         headers = {
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
@@ -83,21 +100,61 @@ class AISupport(commands.Cog):
         }
 
         try:
-            async with self.http_session.post(url, headers=headers, json=payload, timeout=20) as resp:
-                if resp.status == 429:
-                    return None, "rate_limited"
-                if resp.status >= 400:
-                    err_txt = await resp.text()
-                    return None, f"http_{resp.status}: {err_txt[:150]}"
+            async with self.http_session.post(
+                url, headers=headers, json=payload, timeout=20
+            ) as resp:
+                status = resp.status
+                if status in {429, 500, 502, 503, 504}:
+                    err_txt = (await resp.text())[:150]
+                    return None, f"http_{status}: {err_txt}", status
+                if status >= 400:
+                    err_txt = (await resp.text())[:150]
+                    return None, f"http_{status}: {err_txt}", status
                 data = await resp.json()
                 candidates = data.get("candidates") or []
                 if not candidates:
-                    return None, "empty_candidates"
+                    return None, "empty_candidates", status
                 parts = ((candidates[0].get("content") or {}).get("parts")) or []
-                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-                return (text or None), None
+                text = "".join(
+                    p.get("text", "") for p in parts if isinstance(p, dict)
+                ).strip()
+                return (text or None), None, status
         except Exception as exc:
-            return None, f"request_error: {exc}"
+            return None, f"request_error: {exc}", None
+
+    async def _call_gemini(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        max_tokens: int = 500,
+    ) -> tuple[str | None, str | None]:
+        """Retries transient 503/429 errors and falls back to FALLBACK_MODEL if overloaded."""
+        if not self.api_key:
+            return None, "GEMINI_API_KEY is not set"
+
+        models_to_try = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            models_to_try.append(self.fallback_model)
+
+        last_err = "unknown_error"
+        for idx, model_name in enumerate(models_to_try):
+            attempts = 2 if idx == 0 else 1
+            for attempt in range(attempts):
+                text, err, status = await self._call_single_model(
+                    model_name=model_name,
+                    system_instruction=system_instruction,
+                    user_prompt=user_prompt,
+                    max_tokens=max_tokens,
+                )
+                if text and not err:
+                    return text, None
+                last_err = err or "empty_response"
+                if status in {429, 500, 502, 503, 504} and attempt + 1 < attempts:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                break
+
+        return None, last_err
 
     async def _get_rules(self) -> list[dict]:
         docs = []
@@ -126,8 +183,28 @@ class AISupport(commands.Cog):
         except Exception:
             return None
 
+    async def _ask_training_question(self, thread, question: str):
+        t_ch = await self._get_training_channel()
+        if not t_ch or not question:
+            return
+        tid = str(thread.id)
+        ch_name = getattr(getattr(thread, "channel", None), "name", tid)
+        try:
+            prompt_msg = await t_ch.send(
+                f"**Question from ticket `{ch_name}` (`{tid}`):**\n"
+                f"{question}\n"
+                f"*Reply to this message with the policy/answer so I know for next time.*"
+            )
+            await self.pending_coll.insert_one({
+                "prompt_message_id": prompt_msg.id,
+                "thread_id": tid,
+                "question": question,
+            })
+        except Exception:
+            pass
+
     async def _handoff_to_staff(self, thread, reason: str, training_question: str | None = None):
-        """Marks thread as human-handled, pings staff, and optionally asks #ai-training."""
+        """Marks thread as human-handled, pings staff, and asks #ai-training if a question applies."""
         tid = str(thread.id)
         await self.threads_coll.update_one(
             {"_id": tid},
@@ -143,23 +220,12 @@ class AISupport(commands.Cog):
             pass
 
         if training_question:
-            t_ch = await self._get_training_channel()
-            if t_ch:
-                try:
-                    prompt_msg = await t_ch.send(
-                        f"**Question from ticket `{thread.channel.name}` (`{tid}`):**\n"
-                        f"{training_question}\n"
-                        f"*Reply to this message with the policy/answer so I know for next time.*"
-                    )
-                    await self.pending_coll.insert_one({
-                        "prompt_message_id": prompt_msg.id,
-                        "thread_id": tid,
-                        "question": training_question,
-                    })
-                except Exception:
-                    pass
+            await self._ask_training_question(thread, training_question)
 
     async def _handle_ticket_message(self, thread, message):
+        if not await self._is_enabled():
+            return
+
         tid = str(thread.id)
         state = await self.threads_coll.find_one({"_id": tid}) or {}
         if state.get("human_takeover"):
@@ -169,7 +235,10 @@ class AISupport(commands.Cog):
         if not user_text:
             return
 
-        if re.search(r"\b(human|staff|mod|moderator|admin|person|agent|support team)\b", user_text.lower()):
+        if re.search(
+            r"\b(human|staff|mod|moderator|admin|person|agent|support team)\b",
+            user_text.lower(),
+        ):
             await self._handoff_to_staff(thread, "user requested human staff")
             return
 
@@ -198,17 +267,32 @@ class AISupport(commands.Cog):
 
         parsed = _extract_json_object(reply_text)
         if not parsed:
-            await self._handoff_to_staff(thread, "could not parse AI response")
+            await self._handoff_to_staff(
+                thread,
+                "could not parse AI response",
+                training_question=f'A user asked: "{user_text[:220]}" — how should staff answer or handle this?',
+            )
             return
 
         if parsed.get("escalate"):
-            q = (parsed.get("training_question") or f"How should staff handle: \"{user_text[:200]}\"?").strip()
-            await self._handoff_to_staff(thread, parsed.get("reason") or "needs human review", training_question=q)
+            q = (
+                parsed.get("training_question")
+                or f'A user asked: "{user_text[:220]}" — what is our policy/answer for this?'
+            ).strip()
+            await self._handoff_to_staff(
+                thread,
+                parsed.get("reason") or "needs human review",
+                training_question=q,
+            )
             return
 
         answer = (parsed.get("reply") or "").strip()
         if not answer:
-            await self._handoff_to_staff(thread, "empty AI answer")
+            await self._handoff_to_staff(
+                thread,
+                "empty AI answer",
+                training_question=f'A user asked: "{user_text[:220]}" — what should the response be?',
+            )
             return
 
         try:
@@ -222,12 +306,12 @@ class AISupport(commands.Cog):
             await self._handoff_to_staff(thread, "failed to send thread reply")
 
     @commands.Cog.listener()
-    async def on_thread_ready(self, thread, creator, category, initial_message):
+    async def on_thread_ready(self, thread, creator, category, initial_message, *args, **kwargs):
         if initial_message and not getattr(initial_message.author, "bot", False):
             await self._handle_ticket_message(thread, initial_message)
 
     @commands.Cog.listener()
-    async def on_thread_reply(self, thread, from_mod, message):
+    async def on_thread_reply(self, thread, from_mod, message, *args, **kwargs):
         if getattr(message.author, "bot", False):
             return
         if from_mod:
@@ -240,9 +324,12 @@ class AISupport(commands.Cog):
         await self._handle_ticket_message(thread, message)
 
     @commands.Cog.listener()
-    async def on_thread_close(self, thread, closer, silent):
+    async def on_thread_close(self, thread, closer=None, silent=False, *args, **kwargs):
         tid = str(thread.id)
         await self.threads_coll.delete_one({"_id": tid})
+
+        if not await self._is_enabled():
+            return
 
         t_ch = await self._get_training_channel()
         if not t_ch or not self.api_key:
@@ -269,8 +356,8 @@ class AISupport(commands.Cog):
         extract_prompt = (
             "Review this closed support ticket transcript (ignore usernames/IDs). "
             "If it shows a reusable rule, policy, or FAQ answer worth remembering for future tickets, "
-            "return JSON: {\"learn\": true, \"topic\": \"short topic\", \"rule\": \"concise rule/FAQ statement\"}. "
-            "If it was one-off, unclear, or not a reusable rule, return JSON: {\"learn\": false}.\n\n"
+            'return JSON: {"learn": true, "topic": "short topic", "rule": "concise rule/FAQ statement"}. '
+            'If it was one-off, unclear, or not a reusable rule, return JSON: {"learn": false}.\n\n'
             "TRANSCRIPT:\n" + "\n".join(transcript_lines)
         )
 
@@ -346,6 +433,9 @@ class AISupport(commands.Cog):
         if any(message.content.startswith(p) for p in prefixes if p):
             return
 
+        if not await self._is_enabled():
+            return
+
         ref_id = getattr(getattr(message, "reference", None), "message_id", None)
         pending_q = None
         if ref_id:
@@ -353,13 +443,22 @@ class AISupport(commands.Cog):
 
         existing_rules = await self._get_rules()
         rules_json = json.dumps(
-            [{"id": str(r["_id"]), "topic": r.get("topic", ""), "content": r.get("content", "")} for r in existing_rules],
+            [
+                {
+                    "id": str(r["_id"]),
+                    "topic": r.get("topic", ""),
+                    "content": r.get("content", ""),
+                }
+                for r in existing_rules
+            ],
             default=str,
         )
 
         context_note = ""
         if pending_q:
-            context_note = f"Staff is answering this question from a ticket: \"{pending_q.get('question', '')}\"\n"
+            context_note = (
+                f"Staff is answering this question from a ticket: \"{pending_q.get('question', '')}\"\n"
+            )
 
         train_prompt = (
             "You manage a Discord Modmail support knowledge base from natural-language staff messages.\n"
@@ -394,22 +493,24 @@ class AISupport(commands.Cog):
                 await self.pending_coll.delete_one({"_id": pending_q["_id"]})
             await message.channel.send(f"Added rule (**{topic}**): {content}")
         elif action == "update" and data.get("id") and (data.get("content") or "").strip():
-            from bson import ObjectId
             try:
                 oid = ObjectId(str(data["id"]))
                 update_fields = {"content": str(data["content"]).strip()[:500]}
                 if (data.get("topic") or "").strip():
                     update_fields["topic"] = str(data["topic"]).strip()[:80]
                 await self.rules_coll.update_one({"_id": oid}, {"$set": update_fields})
-                await message.channel.send(f"Updated rule: {data.get('summary') or update_fields['content']}")
+                await message.channel.send(
+                    f"Updated rule: {data.get('summary') or update_fields['content']}"
+                )
             except Exception:
                 await message.channel.send("Couldn't match that rule ID to update.")
         elif action == "remove" and data.get("id"):
-            from bson import ObjectId
             try:
                 oid = ObjectId(str(data["id"]))
                 await self.rules_coll.delete_one({"_id": oid})
-                await message.channel.send(f"Removed rule: {data.get('summary') or data['id']}")
+                await message.channel.send(
+                    f"Removed rule: {data.get('summary') or data['id']}"
+                )
             except Exception:
                 await message.channel.send("Couldn't match that rule ID to remove.")
         else:
@@ -418,8 +519,33 @@ class AISupport(commands.Cog):
     @commands.group(name="aisupport", invoke_without_command=True)
     @commands.is_owner()
     async def aisupport(self, ctx):
-        """Manage AI support rules and human handoff state."""
-        await ctx.send("Subcommands: `rules`, `resume` (in a ticket thread)")
+        """Manage AI support rules, enable state, and human handoff."""
+        await ctx.send(
+            "Subcommands: `enable`, `disable`, `status`, `rules`, `resume` (in a ticket thread)"
+        )
+
+    @aisupport.command(name="enable")
+    @commands.is_owner()
+    async def enable_ai(self, ctx):
+        await self._set_enabled(True)
+        await ctx.send("AI support is now **enabled**.")
+
+    @aisupport.command(name="disable")
+    @commands.is_owner()
+    async def disable_ai(self, ctx):
+        await self._set_enabled(False)
+        await ctx.send("AI support is now **disabled**.")
+
+    @aisupport.command(name="status")
+    @commands.is_owner()
+    async def ai_status(self, ctx):
+        enabled = await self._is_enabled()
+        rules_count = await self.rules_coll.count_documents({})
+        await ctx.send(
+            f"**AI Support Status:** {'Enabled' if enabled else 'Disabled'}\n"
+            f"**Model:** `{self.model}` (fallback: `{self.fallback_model}`)\n"
+            f"**Stored Rules:** `{rules_count}`"
+        )
 
     @aisupport.command(name="rules")
     @commands.is_owner()
@@ -428,7 +554,10 @@ class AISupport(commands.Cog):
         if not rules:
             await ctx.send("No rules stored yet. Type in `#ai-training` to teach me!")
             return
-        lines = [f"`{r['_id']}` • **{r.get('topic', 'General')}**: {r.get('content', '')}" for r in rules]
+        lines = [
+            f"`{r['_id']}` • **{r.get('topic', 'General')}**: {r.get('content', '')}"
+            for r in rules
+        ]
         await ctx.send("\n".join(lines)[:1900])
 
     @aisupport.command(name="resume")
