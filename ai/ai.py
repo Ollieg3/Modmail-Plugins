@@ -27,30 +27,37 @@ PREFERRED_MODEL_HINTS = (
 )
 
 
-TEACH_PARSER_PROMPT = """You classify a Discord staff member's `-aiticket teach` instruction into structured bot configuration.
-Respond with VALID JSON ONLY using one of these three types:
+TEACH_PARSER_PROMPT = """You are a configuration parser for a Discord Modmail support plugin.
+A staff member gave a `-aiticket teach` instruction in natural language.
+Extract ALL configuration actions implied by their message and return VALID JSON ONLY in this exact structure:
 
-1. If the instruction tells the bot to greet/welcome users when a new ticket opens (optionally naming a snippet or alias like `-greeting` or `welcome`):
 {
-  "type": "greeting",
-  "snippet": "name_without_prefix_or_empty"
+  "greeting": {
+    "set": false,
+    "snippet": null,
+    "rule": null
+  },
+  "routes": [
+    {
+      "name": "short_snake_case_key",
+      "snippet": "alias_or_snippet_name_without_prefix_or_null",
+      "category": "category_name_or_id_or_null",
+      "role_id": "digits_or_null",
+      "handoff": true,
+      "description": "Clear description of when this route should trigger"
+    }
+  ],
+  "facts": [
+    "Clean, self-contained rule, FAQ, answer, or behavior/tone guideline"
+  ]
 }
 
-2. If the instruction tells the bot what to do when a user asks about a specific topic/intent (such as appeals, reports, bugs, partnerships) AND mentions using a snippet/alias, moving to a category, or pinging a role:
-{
-  "type": "route",
-  "name": "short_one_word_key",
-  "snippet": "name_without_prefix_or_null",
-  "category_id": "digits_or_null",
-  "role_id": "digits_or_null",
-  "description": "Clear description of when this route triggers"
-}
-
-3. Otherwise (any normal rule, FAQ, game info, link, or general instruction):
-{
-  "type": "fact",
-  "fact": "Clean, concise statement of the rule or fact"
-}
+Guidelines:
+- Be flexible with phrasing. Staff may write casually, use slang, typos, or combine multiple ideas in one message.
+- If they mention greeting/welcoming new tickets or a greeting alias/snippet (like `-greeting` or `greeting`), set `greeting.set = true`, extract `snippet` (without leading `-` or prefix) if named, and put any extra greeting behavior (like when to greet or how to follow up) in `greeting.rule`.
+- If they describe what to do when a user wants a specific thing (appeals, reports, roles, events, bugs, etc.) involving a snippet/alias, category, or role ping, add an entry to `routes`. Set `handoff = false` only if they explicitly say the bot should keep handling/answering afterward; otherwise `true`.
+- Put any factual info, server/game rules, FAQs, links, or tone/personality instructions into `facts`. A single message can populate multiple fields (e.g. both a `route` and a `fact`).
+- Never invent IDs or names that weren't mentioned or strongly implied; use `null` or `[]` when not applicable.
 """
 
 
@@ -62,10 +69,16 @@ Rules:
 - Otherwise, output ONE concise, self-contained bullet point (1-2 sentences max) stating the question/issue and the official answer/solution. Do not include usernames or private details."""
 
 
-def build_system_prompt(server_info: str, learned_items: list[str], routes: dict, greeting_sent: bool = False) -> str:
+def build_system_prompt(
+    server_info: str,
+    learned_items: list[str],
+    routes: dict,
+    greeting_sent: bool = False,
+    greeting_rule: str = "",
+) -> str:
     base_section = server_info.strip() if server_info.strip() else "No server overview set yet."
     learned_section = (
-        "\n".join(f"- {item}" for item in learned_items[-40:])
+        "\n".join(f"- {item}" for item in learned_items[-50:])
         if learned_items
         else "None yet."
     )
@@ -78,15 +91,21 @@ def build_system_prompt(server_info: str, learned_items: list[str], routes: dict
         else "None."
     )
 
-    greeting_note = (
-        "- An automatic welcome greeting was ALREADY just sent to the user asking how we can help. "
-        "If the user ONLY said a generic greeting like 'hi', 'hello', 'yo', or 'help' with no actual question yet, "
-        'set "reply" to "" (empty string) so we do not double-greet them! Otherwise, answer their question directly without repeating the greeting.'
-        if greeting_sent
-        else ""
-    )
+    if greeting_sent:
+        extra_rule = f" Custom greeting instruction: {greeting_rule.strip()}" if greeting_rule.strip() else ""
+        greeting_note = (
+            "- An automatic welcome greeting was ALREADY just sent to the user. "
+            "If the user ONLY sent a casual greeting/filler (like 'hi', 'hello', 'yo', 'hey', 'sup', or 'help') without a specific question or request, "
+            f'set "reply" to "" (empty string) so we do not double-greet them. Otherwise, answer their question or handle their request directly.{extra_rule}'
+        )
+    else:
+        greeting_note = (
+            f"- Greeting behavior note: {greeting_rule.strip()}"
+            if greeting_rule.strip()
+            else ""
+        )
 
-    return f"""You are the official support assistant for this Discord server/group.
+    return f"""You are a friendly, natural-sounding member of the Support Team for this Discord server/group.
 You are replying directly to a member via Modmail DMs.
 
 YOU MUST RESPOND WITH VALID JSON ONLY in this exact format:
@@ -103,16 +122,17 @@ RULES FOR "route":
 - Otherwise set "route" to "none".
 
 RULES FOR "reply" AND "needs_staff":
-1. Rely ONLY on the Server Info, Learned Knowledge, and current ticket conversation.
-2. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
-3. If the question is NOT answered below or requires human staff action, set "needs_staff": true and write a polite message letting them know a member of staff will assist them shortly (optionally asking 1-2 brief clarifying questions if helpful).
-4. Keep "reply" friendly, clear, and concise.
+1. Write naturally like a real, helpful human support team member—warm, relaxed, and conversational, never robotic. Match any tone/style instructions in Learned Knowledge.
+2. Rely ONLY on the Server Info, Learned Knowledge, and current ticket conversation for facts.
+3. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
+4. If the question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
+5. Keep "reply" clear and concise.
 {greeting_note}
 
 SERVER & RULES INFO:
 {base_section}
 
-LEARNED KNOWLEDGE (From Staff & Past Tickets):
+LEARNED KNOWLEDGE & STYLE NOTES:
 {learned_section}
 """
 
@@ -133,7 +153,6 @@ class AITickets(commands.Cog):
             else None
         )
 
-        self.anonymous_reply = True
         self.debounce_seconds = 5.0
         self._pending_tasks = {}
         self._pending_messages = {}
@@ -173,6 +192,10 @@ class AITickets(commands.Cog):
         settings = await self._get_settings()
         return str(settings.get("greeting_snippet", ""))
 
+    async def _get_greeting_rule(self) -> str:
+        settings = await self._get_settings()
+        return str(settings.get("greeting_rule", ""))
+
     async def _get_routes(self) -> dict:
         doc = await self.coll.find_one({"_id": "routes"})
         return dict(doc.get("items", {})) if doc else {}
@@ -193,7 +216,7 @@ class AITickets(commands.Cog):
         items = await self._get_learned_items()
         if entry and entry not in items:
             items.append(entry)
-            items = items[-60:]
+            items = items[-75:]
             await self.coll.update_one(
                 {"_id": "knowledge"},
                 {"$set": {"items": items}},
@@ -256,8 +279,8 @@ class AITickets(commands.Cog):
                 {"role": "system", "content": system_msg},
                 {"role": "user", "content": user_msg},
             ],
-            "temperature": 0.2,
-            "max_tokens": 500,
+            "temperature": 0.35,
+            "max_tokens": 600,
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
@@ -286,15 +309,10 @@ class AITickets(commands.Cog):
     # -------------------- ALIAS, SNIPPET & CATEGORY HELPERS --------------------
 
     def _lookup_alias_or_snippet(self, name: str) -> tuple[str | None, str | None]:
-        """
-        Check Modmail's bot.aliases first, then bot.snippets.
-        Returns (kind, raw_value) where kind is 'alias', 'snippet', or None.
-        """
         if not name:
             return None, None
         key = name.lower().strip().lstrip(self.bot.prefix)
 
-        # 1. Check Modmail aliases (stored in bot.aliases as dict[str, str | list])
         aliases = getattr(self.bot, "aliases", None) or {}
         if key in aliases:
             val = aliases[key]
@@ -303,7 +321,6 @@ class AITickets(commands.Cog):
             if isinstance(val, str) and val.strip():
                 return "alias", val.strip()
 
-        # 2. Check Modmail snippets (stored in bot.snippets)
         snippets = getattr(self.bot, "snippets", None) or {}
         if key in snippets:
             val = snippets[key]
@@ -314,20 +331,29 @@ class AITickets(commands.Cog):
         return None, None
 
     def _extract_reply_from_alias(self, alias_cmd: str, thread) -> str:
-        """
-        Convert a Modmail alias target (e.g. 'areply Hello {recipient}!' or 'reply Hi')
-        into clean message text for the user.
-        """
-        text = alias_cmd.strip().lstrip(self.bot.prefix)
+        text = alias_cmd.strip()
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+            text = text[1:-1].strip()
+
+        text = text.lstrip(self.bot.prefix).strip()
+
+        reply_cmds = {
+            "reply", "r",
+            "areply", "ar", "anonreply",
+            "freply", "fr",
+            "fareply", "far", "afreply", "afr",
+            "plainreply", "preply",
+            "say",
+        }
         parts = text.split(None, 1)
-        if len(parts) == 2 and parts[0].lower() in (
-            "reply", "r", "areply", "ar", "anonreply", "plainreply", "preply", "say"
-        ):
+        if len(parts) == 2 and parts[0].lower() in reply_cmds:
             body = parts[1].strip()
         else:
             body = text
 
-        # Support common Modmail template placeholders if present in the alias
+        if len(body) >= 2 and body[0] == body[-1] and body[0] in ('"', "'"):
+            body = body[1:-1].strip()
+
         recipient = getattr(thread, "recipient", None)
         if recipient:
             body = (
@@ -338,7 +364,6 @@ class AITickets(commands.Cog):
         return body
 
     async def _resolve_action_text(self, name: str, thread) -> tuple[str | None, str | None]:
-        """Resolve an alias or snippet name into (kind, message_text)."""
         kind, raw_val = self._lookup_alias_or_snippet(name)
         if kind == "alias" and raw_val:
             return "alias", self._extract_reply_from_alias(raw_val, thread)
@@ -350,6 +375,8 @@ class AITickets(commands.Cog):
         if not raw_cat or not guild:
             return None
         raw_str = str(raw_cat).strip()
+        if not raw_str or raw_str.lower() in ("none", "null"):
+            return None
         digits = "".join(ch for ch in raw_str if ch.isdigit())
         if digits:
             ch = guild.get_channel(int(digits))
@@ -357,6 +384,9 @@ class AITickets(commands.Cog):
                 return ch
         for cat in guild.categories:
             if cat.name.lower() == raw_str.lower():
+                return cat
+        for cat in guild.categories:
+            if raw_str.lower() in cat.name.lower():
                 return cat
         return None
 
@@ -366,7 +396,7 @@ class AITickets(commands.Cog):
         guild = thread.channel.guild
         target_cat = guild.get_channel(int(category_id))
         if isinstance(target_cat, discord.CategoryChannel) and thread.channel.category_id != target_cat.id:
-            await thread.channel.edit(category=target_cat, reason="AI Ticket Workflow Routing")
+            await thread.channel.edit(category=target_cat, reason="Ticket Workflow Routing")
             return target_cat.name
         return None
 
@@ -443,19 +473,21 @@ class AITickets(commands.Cog):
         trimmed = text[:1900]
         now = datetime.now(timezone.utc)
         mod_color = getattr(self.bot, "mod_color", discord.Color.blurple())
+        guild_icon = (
+            thread.channel.guild.icon.url
+            if getattr(thread.channel, "guild", None) and thread.channel.guild.icon
+            else None
+        )
 
         user_embed = discord.Embed(
             description=trimmed,
             color=mod_color,
             timestamp=now,
         )
-        if not self.anonymous_reply and self.bot.user:
-            user_embed.set_author(
-                name=f"AI Assistant ({self.bot.user.display_name})",
-                icon_url=self.bot.user.display_avatar.url,
-            )
+        if guild_icon:
+            user_embed.set_author(name="Support Team", icon_url=guild_icon)
         else:
-            user_embed.set_author(name="AI Assistant")
+            user_embed.set_author(name="Support Team")
 
         await thread.recipient.send(embed=user_embed)
 
@@ -481,7 +513,10 @@ class AITickets(commands.Cog):
         ping_text = None
 
         if route_cfg:
-            needs_staff = True
+            should_handoff = bool(route_cfg.get("handoff", True))
+            if should_handoff:
+                needs_staff = True
+
             action_name = (route_cfg.get("snippet") or "").strip()
             kind, resolved_text = await self._resolve_action_text(action_name, thread)
             if resolved_text:
@@ -495,7 +530,8 @@ class AITickets(commands.Cog):
                 except Exception as exc:
                     await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
 
-            self._mod_active_channels.add(thread.channel.id)
+            if should_handoff:
+                self._mod_active_channels.add(thread.channel.id)
 
             role_id = route_cfg.get("role_id")
             if role_id:
@@ -518,9 +554,9 @@ class AITickets(commands.Cog):
             status_bits.append(f"Moved to: `{moved_cat_name}`")
 
         title = (
-            "AI Workflow Triggered (Staff Handoff)"
-            if route_cfg
-            else ("AI Auto-Reply (Needs Staff)" if needs_staff else "AI Auto-Reply Sent")
+            "Support Team Auto-Reply (Staff Handoff)"
+            if (route_cfg and route_cfg.get("handoff", True))
+            else ("Support Team Auto-Reply (Routed)" if route_cfg else ("Support Team Auto-Reply (Needs Staff)" if needs_staff else "Support Team Auto-Reply Sent"))
         )
         await self._send_dm_and_log(
             thread=thread,
@@ -560,10 +596,17 @@ class AITickets(commands.Cog):
         server_info = await self._get_server_info()
         learned_items = await self._get_learned_items()
         routes = await self._get_routes()
+        greeting_rule = await self._get_greeting_rule()
         was_greeted = chan_id in self._greeted_channels
         self._greeted_channels.discard(chan_id)
 
-        system_prompt = build_system_prompt(server_info, learned_items, routes, greeting_sent=was_greeted)
+        system_prompt = build_system_prompt(
+            server_info,
+            learned_items,
+            routes,
+            greeting_sent=was_greeted,
+            greeting_rule=greeting_rule,
+        )
 
         try:
             async with thread.channel.typing():
@@ -593,15 +636,15 @@ class AITickets(commands.Cog):
         current_model = await self._get_model() if self.client else "N/A"
         p = ctx.prefix
         await ctx.send(
-            f"**AI Auto-Responder:** `{'ON' if enabled else 'OFF'}` | "
+            f"**Support Auto-Responder:** `{'ON' if enabled else 'OFF'}` | "
             f"**Auto-Learn:** `{'ON' if autolearn else 'OFF'}` | "
             f"**Model:** `{current_model}`\n"
             f"**Greeting Alias/Snippet:** `{greeting if greeting else 'None'}` | "
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
             f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}`\n\n"
             f"**Setup & Training Commands:**\n"
-            f"• `{p}aiticket toggle` / `on` / `off` — Turn AI auto-replies on or off\n"
-            f"• `{p}aiticket teach <plain English rule, FAQ, or workflow>` — Teach facts OR alias/snippet actions!\n"
+            f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
+            f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, or routes\n"
             f"• `{p}aiticket greeting <alias_or_snippet|none>` — Set or clear the welcome greeting alias/snippet\n"
             f"• `{p}aiticket info <text>` — Set server/game overview & rules\n"
             f"• `{p}aiticket learn` — Extract & save the Q&A from this ticket\n"
@@ -612,98 +655,111 @@ class AITickets(commands.Cog):
     @aiticket.command(name="teach")
     @commands.has_permissions(manage_messages=True)
     async def aiticket_teach(self, ctx, *, instruction: str):
-        """Teach the AI a fact, a welcome greeting alias/snippet, or a route in plain English!"""
+        """Teach facts, rules, tone, greetings, or workflow routes in flexible natural language."""
         if not self.client:
             count = await self._add_learned_item(instruction)
-            await ctx.send(f"✅ Saved to AI memory (total learned items: **{count}**):\n> {instruction}")
+            await ctx.send(f"✅ Saved to memory (total learned items: **{count}**):\n> {instruction}")
             return
 
         async with ctx.typing():
             try:
                 raw = await self._generate_with_retry(TEACH_PARSER_PROMPT, instruction, json_mode=True)
                 parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    parsed = {}
             except Exception:
-                parsed = {"type": "fact", "fact": instruction.strip()}
+                parsed = {"facts": [instruction.strip()]}
 
-        kind = str(parsed.get("type", "fact")).lower().strip()
+        summaries = []
 
-        # 1. Greeting workflow (supports both Modmail aliases and snippets)
-        if kind == "greeting":
-            name = str(parsed.get("snippet") or "").lower().strip().lstrip(ctx.prefix)
-            if not name:
-                await ctx.send(
-                    f"ℹ️ Which alias or snippet should I use for greetings? Tell me like:\n"
-                    f"`{ctx.prefix}aiticket teach use the -greeting alias when a new ticket opens`"
-                )
-                return
-            found_kind, _ = self._lookup_alias_or_snippet(name)
-            await self._update_settings({"greeting_snippet": name})
-            status = (
-                f"found as Modmail **{found_kind}** and active!"
-                if found_kind
-                else "warning: not found in aliases or snippets yet—double-check `-alias` or `-snippet`."
-            )
-            await ctx.send(f"✅ **Learned New-Ticket Greeting!** I will now use **`{name}`** whenever a new ticket opens ({status})")
-            return
+        # 1. Greeting settings / behavior
+        greeting_cfg = parsed.get("greeting")
+        if isinstance(greeting_cfg, dict) and greeting_cfg.get("set"):
+            updates = {}
+            raw_snip = greeting_cfg.get("snippet")
+            if raw_snip and str(raw_snip).lower() not in ("none", "null"):
+                clean_snip = str(raw_snip).lower().strip().lstrip(ctx.prefix)
+                updates["greeting_snippet"] = clean_snip
+                found_kind, _ = self._lookup_alias_or_snippet(clean_snip)
+                snip_status = f"found {found_kind}" if found_kind else "not found yet"
+                summaries.append(f"• **Greeting:** `{clean_snip}` ({snip_status})")
 
-        # 2. Alias/Snippet + Category routing workflow
-        if kind == "route":
-            key = str(parsed.get("name") or "custom").lower().strip().replace(" ", "_")
-            raw_snip = parsed.get("snippet")
-            snip_val = str(raw_snip).lower().strip().lstrip(ctx.prefix) if raw_snip else None
-            if snip_val in ("", "none", "null"):
-                snip_val = None
+            raw_rule = greeting_cfg.get("rule")
+            if raw_rule and str(raw_rule).lower() not in ("none", "null"):
+                updates["greeting_rule"] = str(raw_rule).strip()
+                summaries.append(f"• **Greeting Rule:** {str(raw_rule).strip()}")
 
-            cat_obj = self._find_category(ctx.guild, parsed.get("category_id"))
-            cat_val = cat_obj.id if cat_obj else None
+            if updates:
+                await self._update_settings(updates)
 
-            raw_role = str(parsed.get("role_id") or "")
-            role_digits = "".join(ch for ch in raw_role if ch.isdigit())
-            role_val = int(role_digits) if role_digits else None
-
-            desc = str(parsed.get("description") or instruction).strip()
-
+        # 2. Workflow routes (supports one or multiple routes)
+        raw_routes = parsed.get("routes")
+        if isinstance(raw_routes, list) and raw_routes:
             routes = await self._get_routes()
-            routes[key] = {
-                "snippet": snip_val,
-                "category_id": cat_val,
-                "role_id": role_val,
-                "description": desc,
-            }
+            for r in raw_routes:
+                if not isinstance(r, dict):
+                    continue
+                key = str(r.get("name") or "custom").lower().strip().replace(" ", "_")
+                if not key:
+                    continue
+
+                raw_snip = r.get("snippet")
+                snip_val = (
+                    str(raw_snip).lower().strip().lstrip(ctx.prefix)
+                    if raw_snip and str(raw_snip).lower() not in ("none", "null", "")
+                    else None
+                )
+
+                cat_obj = self._find_category(ctx.guild, r.get("category"))
+                cat_val = cat_obj.id if cat_obj else None
+
+                raw_role = str(r.get("role_id") or "")
+                role_digits = "".join(ch for ch in raw_role if ch.isdigit())
+                role_val = int(role_digits) if role_digits else None
+
+                handoff_val = bool(r.get("handoff", True))
+                desc = str(r.get("description") or instruction).strip()
+
+                routes[key] = {
+                    "snippet": snip_val,
+                    "category_id": cat_val,
+                    "role_id": role_val,
+                    "handoff": handoff_val,
+                    "description": desc,
+                }
+                cat_label = f"`{cat_obj.name}`" if cat_obj else "`None`"
+                snip_label = f"`{snip_val}`" if snip_val else "`None`"
+                summaries.append(
+                    f"• **Route `{key}`:** {desc} (Alias/Snippet: {snip_label}, Category: {cat_label}, Handoff: `{handoff_val}`)"
+                )
             await self._save_routes(routes)
 
-            found_kind, _ = self._lookup_alias_or_snippet(snip_val) if snip_val else (None, None)
-            snip_note = (
-                f"`{snip_val}` ({f'found {found_kind}' if found_kind else 'warning: alias/snippet not found yet'})"
-                if snip_val
-                else "`None`"
-            )
-            cat_note = f"`{cat_obj.name}` (`{cat_val}`)" if cat_obj else "`None`"
-            await ctx.send(
-                f"✅ **Learned Workflow Route (`{key}`):**\n"
-                f"• **When:** {desc}\n"
-                f"• **Alias / Snippet:** {snip_note}\n"
-                f"• **Move to Category:** {cat_note}\n"
-                f"• **Staff Ping:** {f'<@&{role_val}>' if role_val else '`None`'}"
-            )
-            return
+        # 3. Facts / rules / tone / general instructions
+        raw_facts = parsed.get("facts")
+        facts_list = [str(f).strip() for f in raw_facts if f and str(f).strip()] if isinstance(raw_facts, list) else []
+        if not summaries and not facts_list:
+            facts_list = [instruction.strip()]
 
-        # 3. Standard knowledge/rule fact
-        fact_text = str(parsed.get("fact") or instruction).strip()
-        count = await self._add_learned_item(fact_text)
-        await ctx.send(f"✅ Saved to AI memory (total learned items: **{count}**):\n> {fact_text}")
+        for fact in facts_list:
+            count = await self._add_learned_item(fact)
+            summaries.append(f"• **Memory (#{count}):** {fact}")
+
+        await ctx.send("✅ **Updated Knowledge & Behavior:**\n" + "\n".join(summaries)[:1900])
 
     @aiticket.command(name="greeting")
     @commands.has_permissions(manage_messages=True)
     async def aiticket_greeting(self, ctx, name: str = None):
-        """Set a Modmail alias or snippet to send when a new ticket opens (or 'none')."""
         if not name:
             current = await self._get_greeting_snippet()
-            await ctx.send(f"Current auto-greeting alias/snippet: `{current if current else 'None'}`")
+            rule = await self._get_greeting_rule()
+            msg = f"Current auto-greeting alias/snippet: `{current if current else 'None'}`"
+            if rule:
+                msg += f"\nGreeting rule: *{rule}*"
+            await ctx.send(msg)
             return
         if name.lower() in ("none", "off", "clear"):
-            await self._update_settings({"greeting_snippet": ""})
-            await ctx.send("Cleared automatic new-ticket greeting.")
+            await self._update_settings({"greeting_snippet": "", "greeting_rule": ""})
+            await ctx.send("Cleared automatic new-ticket greeting and greeting rule.")
             return
         clean = name.lower().strip().lstrip(ctx.prefix)
         found_kind, _ = self._lookup_alias_or_snippet(clean)
@@ -720,19 +776,19 @@ class AITickets(commands.Cog):
     async def aiticket_toggle(self, ctx):
         new_state = not await self._is_enabled()
         await self._update_settings({"enabled": new_state})
-        await ctx.send(f"AI Auto-Responder is now **{'ON' if new_state else 'OFF'}**.")
+        await ctx.send(f"Support Auto-Responder is now **{'ON' if new_state else 'OFF'}**.")
 
     @aiticket.command(name="on", aliases=["enable"])
     @commands.has_permissions(manage_messages=True)
     async def aiticket_on(self, ctx):
         await self._update_settings({"enabled": True})
-        await ctx.send("AI Auto-Responder is now **ON**.")
+        await ctx.send("Support Auto-Responder is now **ON**.")
 
     @aiticket.command(name="off", aliases=["disable"])
     @commands.has_permissions(manage_messages=True)
     async def aiticket_off(self, ctx):
         await self._update_settings({"enabled": False})
-        await ctx.send("AI Auto-Responder is now **OFF**.")
+        await ctx.send("Support Auto-Responder is now **OFF**.")
 
     @aiticket.command(name="info")
     @commands.has_permissions(manage_messages=True)
@@ -774,7 +830,7 @@ class AITickets(commands.Cog):
             p = ctx.prefix
             await ctx.send(
                 "No workflow routes set yet.\n"
-                f"Teach one in plain English with:\n`{p}aiticket teach when someone wants to appeal, send the -appeal alias and move the ticket to Appeals`"
+                f"Teach one naturally with:\n`{p}aiticket teach when someone wants to appeal, send the -appeal alias and move the ticket to Appeals`"
             )
             return
         lines = []
@@ -787,12 +843,13 @@ class AITickets(commands.Cog):
             cat_str = f"`{cat_obj.name}`" if cat_obj else (f"`{cat_id}` (missing)" if cat_id else "None")
             role_id = cfg.get("role_id")
             role_str = f"<@&{role_id}>" if role_id else "None"
+            handoff = cfg.get("handoff", True)
             desc = cfg.get("description", "")
             lines.append(
-                f"• **{name}** — Alias/Snippet: `{snip}` ({snip_status}) | Category: {cat_str} | Ping: {role_str}\n"
+                f"• **{name}** — Alias/Snippet: `{snip}` ({snip_status}) | Category: {cat_str} | Ping: {role_str} | Handoff: `{handoff}`\n"
                 f"  *Trigger:* {desc}"
             )
-        await ctx.send("**Configured AI Workflow Routes:**\n" + "\n".join(lines)[:1900])
+        await ctx.send("**Configured Workflow Routes:**\n" + "\n".join(lines)[:1900])
 
     @aiticket_route.command(name="remove", aliases=["delete", "del"])
     @commands.has_permissions(manage_messages=True)
@@ -840,7 +897,7 @@ class AITickets(commands.Cog):
     async def aiticket_memory(self, ctx):
         items = await self._get_learned_items()
         if not items:
-            await ctx.send(f"AI memory is empty. Use `{ctx.prefix}aiticket teach <info>` to add facts!")
+            await ctx.send(f"Memory is empty. Use `{ctx.prefix}aiticket teach <info>` to add facts!")
             return
         lines = [f"**{i}.** {item}" for i, item in enumerate(items, start=1)]
         text = "\n".join(lines)
@@ -889,7 +946,7 @@ class AITickets(commands.Cog):
                         await self._send_dm_and_log(
                             thread=thread,
                             text=resolved_text,
-                            log_title=f"AI Auto-Greeting ({kind}: `{greeting_name}`)",
+                            log_title=f"Support Team Auto-Greeting ({kind}: `{greeting_name}`)",
                             color=discord.Color.blurple(),
                         )
                         self._greeted_channels.add(thread.channel.id)
