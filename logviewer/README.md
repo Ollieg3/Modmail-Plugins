@@ -1,15 +1,18 @@
-# 🔐 Custom Logviewer & Category Access Control (`logviewer`)
+# 🔐 Custom Logviewer & Category Access Control
 
 A self-hosted Modmail logviewer plugin with Discord OAuth2 login, per-category role/user access locks, internal note filtering, staff profile stats, and live theme customization.
 
 ---
 
+?plugins add Ollieg3/Modmail-Plugins/logviewer
+
+---
+
 ## Features
-* **Discord OAuth2 Authentication:** Staff sign in with Discord and are redirected straight back to the specific ticket link they opened.
-* **Granular Category Locks:** Restrict individual ticket categories to specific roles or users (e.g., per-department access) while keeping unlocked categories open to your general allowlist.
-* **Executive Full-Access Support:** Grant executive roles global access across every category.
-* **Transcript Controls & Internal Notes:** Separately labels internal channel notes from staff replies and includes a toggle to show or hide internal messages on the fly.
-* **Home Dashboard & Staff Profile (`/profile`):** Displays accessible log counts, staff reply stats, internal note counts, and personal response metrics.
+* **Discord OAuth2 Authentication:** Staff sign in with Discord and whitelist users/roles to see transcripts.
+* **Category Locks:** Restrict individual ticket categories to specific roles or users (e.g., per-department access) while keeping unlocked categories open to your general allowlist.
+* **Transcript Controls & Internal Notes:** Separately labels internal channel notes from staff replies and includes a toggle to show or hide internal messages.
+* **Home Dashboard & Staff Profile:** Displays accessible log counts, staff reply stats, internal note counts, and personal response counter.
 * **Live Branding Customization:** Change the header logo icon and accent color directly from Discord commands without restarting the bot.
 
 ---
@@ -26,8 +29,6 @@ A self-hosted Modmail logviewer plugin with Discord OAuth2 login, per-category r
 * **`?loglock setlogo <IMAGE_URL>`** — Set a custom header icon/logo URL (`?loglock resetlogo` to revert).
 * **`?loglock setcolor <#HEX>`** — Set a custom accent hex color (`?loglock resetcolor` to revert).
 
-*(Replace `?` with your bot's prefix.)*
-
 ---
 
 ## Required Environment Variables
@@ -38,3 +39,11 @@ OAUTH2_CLIENT_SECRET=your_discord_application_client_secret
 LOG_URL=[https://your-logviewer-domain.com](https://your-logviewer-domain.com)
 MODMAIL_GUILD_ID=your_staff_or_modmail_server_id
 GUILD_ID=your_main_server_id
+
+
+
+
+
+---
+
+<sub>AI-assisted development • Original Modmail & logviewer credits to Jerrie Aries & the Modmail team.</sub>
