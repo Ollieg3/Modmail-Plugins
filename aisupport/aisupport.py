@@ -30,6 +30,27 @@ def _extract_json_object(raw_text: str) -> dict | None:
             return None
 
 
+def _is_greeting_only(text: str) -> bool:
+    cleaned = re.sub(r"[^a-zA-Z\s!?]", "", (text or "").strip().lower()).strip()
+    if not cleaned:
+        return True
+    greetings = {
+        "hi", "hey", "hello", "yo", "sup", "hola", "gm", "gn",
+        "good morning", "good afternoon", "good evening", "hiya", "heya",
+    }
+    return cleaned in greetings and len(cleaned.split()) <= 3
+
+
+def _is_done_message(text: str) -> bool:
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return False
+    patterns = [
+        r"\b(that'?s all|thats all|all good|no more questions|nothing else|i'?m good|im good|solved|resolved|thank you|thanks|ty|thx)\b",
+    ]
+    return any(re.search(p, cleaned) for p in patterns) and len(cleaned.split()) <= 10
+
+
 class AISupport(commands.Cog):
     """Self-learning Modmail AI auto-responder using Gemini with #ai-training and human handoff."""
 
@@ -215,14 +236,15 @@ class AISupport(commands.Cog):
         ping = f"<@&{self.staff_role_id}> " if self.staff_role_id else ""
         note = f"{ping}Handing over to staff ({reason}). AI is now paused on this thread."
         try:
-            await thread.channel.send(note)
+            if getattr(thread, "channel", None):
+                await thread.channel.send(note)
         except Exception:
             pass
 
         if training_question:
             await self._ask_training_question(thread, training_question)
 
-    async def _handle_ticket_message(self, thread, message):
+    async def _handle_ticket_message(self, thread, message, is_opening: bool = False):
         if not await self._is_enabled():
             return
 
@@ -232,6 +254,21 @@ class AISupport(commands.Cog):
             return
 
         user_text = (message.content or "").strip()
+
+        if is_opening and _is_greeting_only(user_text):
+            try:
+                await thread.reply(
+                    "Hello! How can we help you today? Feel free to share your question or let us know if you'd like to speak with staff."
+                )
+                await self.threads_coll.update_one(
+                    {"_id": tid},
+                    {"$set": {"human_takeover": False, "awaiting_topic": True}},
+                    upsert=True,
+                )
+            except Exception:
+                pass
+            return
+
         if not user_text:
             return
 
@@ -242,12 +279,26 @@ class AISupport(commands.Cog):
             await self._handoff_to_staff(thread, "user requested human staff")
             return
 
+        if state.get("answered_once") and _is_done_message(user_text):
+            try:
+                await thread.reply(
+                    "Got it—glad that helped! If anything else comes up, just reply here. Otherwise, a staff member will wrap this up shortly."
+                )
+                await self.threads_coll.update_one(
+                    {"_id": tid},
+                    {"$set": {"answered_once": False}},
+                )
+            except Exception:
+                pass
+            return
+
         rules = await self._get_rules()
         rules_text = self._format_rules_for_prompt(rules)
 
         system_prompt = (
             "You are a Discord Modmail support assistant. Answer user questions strictly using the stored rules and FAQs below.\n"
-            "If the question is clearly answered by the rules/FAQs, set \"escalate\": false and write a clear, polite, concise reply.\n"
+            "If the question is clearly answered by the rules/FAQs, set \"escalate\": false and write a clear, polite, concise reply, "
+            "ending with a brief check asking if they have any other questions.\n"
             "If the question is NOT covered by the rules/FAQs, involves a ban appeal/user report/sensitive issue, or you are unsure, "
             "set \"escalate\": true, set \"reply\": \"\", and write a concise \"training_question\" asking staff what policy to follow.\n"
             "Respond ONLY with valid JSON in this exact format:\n"
@@ -299,20 +350,30 @@ class AISupport(commands.Cog):
             await thread.reply(answer)
             await self.threads_coll.update_one(
                 {"_id": tid},
-                {"$set": {"human_takeover": False}},
+                {"$set": {"human_takeover": False, "answered_once": True, "awaiting_topic": False}},
                 upsert=True,
             )
         except Exception:
             await self._handoff_to_staff(thread, "failed to send thread reply")
 
     @commands.Cog.listener()
-    async def on_thread_ready(self, thread, creator, category, initial_message, *args, **kwargs):
+    async def on_thread_ready(self, thread, *args, **kwargs):
+        initial_message = kwargs.get("initial_message")
+        if initial_message is None and len(args) >= 3:
+            initial_message = args[2]
         if initial_message and not getattr(initial_message.author, "bot", False):
-            await self._handle_ticket_message(thread, initial_message)
+            await self._handle_ticket_message(thread, initial_message, is_opening=True)
 
     @commands.Cog.listener()
-    async def on_thread_reply(self, thread, from_mod, message, *args, **kwargs):
-        if getattr(message.author, "bot", False):
+    async def on_thread_reply(self, thread, *args, **kwargs):
+        from_mod = kwargs.get("from_mod")
+        message = kwargs.get("message")
+        if from_mod is None and len(args) >= 1:
+            from_mod = args[0]
+        if message is None and len(args) >= 2:
+            message = args[1]
+
+        if not message or getattr(message.author, "bot", False):
             return
         if from_mod:
             await self.threads_coll.update_one(
@@ -321,10 +382,10 @@ class AISupport(commands.Cog):
                 upsert=True,
             )
             return
-        await self._handle_ticket_message(thread, message)
+        await self._handle_ticket_message(thread, message, is_opening=False)
 
     @commands.Cog.listener()
-    async def on_thread_close(self, thread, closer=None, silent=False, *args, **kwargs):
+    async def on_thread_close(self, thread, *args, **kwargs):
         tid = str(thread.id)
         await self.threads_coll.delete_one({"_id": tid})
 
