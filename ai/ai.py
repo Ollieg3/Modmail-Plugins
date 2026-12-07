@@ -165,32 +165,43 @@ class AITickets(commands.Cog):
         if await self.bot.is_owner(ctx.author):
             return True
 
-        # Check Modmail core permission helpers if exposed by the bot instance
-        for attr_name in ("permission_check", "check_permissions", "has_permission"):
+        perms = getattr(ctx.author, "guild_permissions", None) or getattr(ctx.author, "resolved_permissions", None)
+        if perms and perms.administrator:
+            return True
+
+        # Defer to Modmail / bot permission helpers when available (e.g. -perms overrides)
+        for attr_name in ("permission_check", "check_permissions", "has_permission", "get_permissions"):
             fn = getattr(self.bot, attr_name, None)
             if callable(fn):
+                for call_args in ((ctx,), (ctx.author, ctx.command), (ctx.author,)):
+                    try:
+                        res = fn(*call_args)
+                        if asyncio.iscoroutine(res):
+                            res = await res
+                        if res is True:
+                            return True
+                        if isinstance(res, (int, float)) and res > 0:
+                            return True
+                    except TypeError:
+                        continue
+                    except Exception:
+                        break
+
+        # Check command/parent checks registered by Modmail's permission system outside this cog
+        cmd = ctx.command
+        while cmd is not None:
+            for check in getattr(cmd, "checks", ()):
+                if getattr(check, "__self__", None) is self:
+                    continue
                 try:
-                    res = fn(ctx)
+                    res = check(ctx)
                     if asyncio.iscoroutine(res):
                         res = await res
                     if res:
                         return True
-                except TypeError:
-                    try:
-                        res = fn(ctx.author, ctx.command)
-                        if asyncio.iscoroutine(res):
-                            res = await res
-                        if res:
-                            return True
-                    except Exception:
-                        pass
                 except Exception:
                     pass
-
-        # Check Modmail core admin/mod role IDs or level mappings if present
-        perms = getattr(ctx.author, "guild_permissions", None) or getattr(ctx.author, "resolved_permissions", None)
-        if perms and perms.administrator:
-            return True
+            cmd = getattr(cmd, "parent", None)
 
         author_roles = {r.id for r in getattr(ctx.author, "roles", [])}
         for role_attr in ("mod_roles", "admin_roles", "level_permissions"):
