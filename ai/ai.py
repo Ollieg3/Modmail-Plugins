@@ -1,5 +1,6 @@
 import os
 import sys
+import json
 import asyncio
 from datetime import datetime, timezone
 import discord
@@ -15,12 +16,6 @@ except ImportError:
     OpenAI = None
 
 
-SYSTEM_PROMPT = """You are the official support assistant for this Discord server.
-You are replying directly to a member via Modmail DMs.
-- Be polite, clear, and concise.
-- Help answer their question or guide them on what information to provide for staff.
-- Do not make up server rules, grant permissions, or promise ban/mute appeals—if a human moderator is needed, let them know a staff member will review their ticket shortly."""
-
 PREFERRED_MODEL_HINTS = (
     "llama-4-maverick",
     "llama-4-scout",
@@ -30,6 +25,60 @@ PREFERRED_MODEL_HINTS = (
     "llama-3.1-8b-instant",
     "llama",
 )
+
+
+LEARN_EXTRACTOR_PROMPT = """You extract reusable support knowledge from resolved Discord Modmail tickets.
+Read the ticket transcript below and determine if a staff member provided a clear, reusable answer, rule clarification, or fix that would help future members with the same question.
+
+Rules:
+- If the ticket is private/one-off (a specific user's ban appeal, a report against a specific player, personal drama, or unresolved), output ONLY: NONE
+- Otherwise, output ONE concise, self-contained bullet point (1-2 sentences max) stating the question/issue and the official answer/solution. Do not include usernames or private details."""
+
+
+def build_system_prompt(server_info: str, learned_items: list[str], routes: dict) -> str:
+    base_section = server_info.strip() if server_info.strip() else "No server overview set yet."
+    learned_section = (
+        "\n".join(f"- {item}" for item in learned_items[-40:])
+        if learned_items
+        else "None yet."
+    )
+    route_lines = (
+        "\n".join(
+            f'- "{key}": {cfg.get("description", "")}'
+            for key, cfg in routes.items()
+        )
+        if routes
+        else "None."
+    )
+
+    return f"""You are the official support assistant for this Discord server/group.
+You are replying directly to a member via Modmail DMs.
+
+YOU MUST RESPOND WITH VALID JSON ONLY in this exact format:
+{{
+  "route": "none",
+  "needs_staff": false,
+  "reply": "Your message to the user here"
+}}
+
+RULES FOR "route":
+- Check if the user's message matches one of these configured workflow routes:
+{route_lines}
+- If it matches, set "route" to that exact route key and "needs_staff" to true.
+- Otherwise set "route" to "none".
+
+RULES FOR "reply" AND "needs_staff":
+1. Rely ONLY on the Server Info, Learned Knowledge, and current ticket conversation.
+2. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
+3. If the question is NOT answered below or requires human staff action, set "needs_staff": true and write a polite message letting them know a member of staff will assist them shortly (optionally asking 1-2 brief clarifying questions if helpful).
+4. Keep "reply" friendly, clear, and concise.
+
+SERVER & RULES INFO:
+{base_section}
+
+LEARNED KNOWLEDGE (From Staff & Past Tickets):
+{learned_section}
+"""
 
 
 class AITickets(commands.Cog):
@@ -48,41 +97,84 @@ class AITickets(commands.Cog):
             else None
         )
 
-        # True = hides bot/mod name in user DMs (like -areply)
         self.anonymous_reply = True
-        # Waits 5s to bundle rapid consecutive user messages into 1 API call
         self.debounce_seconds = 5.0
         self._pending_tasks = {}
         self._pending_messages = {}
+        self._mod_active_channels = set()
+
+    # -------------------- DATABASE HELPERS --------------------
+
+    async def _get_settings(self) -> dict:
+        doc = await self.coll.find_one({"_id": "settings"})
+        return doc or {}
+
+    async def _update_settings(self, fields: dict) -> None:
+        await self.coll.update_one(
+            {"_id": "settings"},
+            {"$set": fields},
+            upsert=True,
+        )
 
     async def _is_enabled(self) -> bool:
-        """Return whether AI auto-response is enabled (defaults to True)."""
-        doc = await self.coll.find_one({"_id": "settings"})
-        if not doc:
-            return True
-        return bool(doc.get("enabled", True))
+        settings = await self._get_settings()
+        return bool(settings.get("enabled", True))
 
-    async def _set_enabled(self, enabled: bool) -> None:
+    async def _is_autolearn_enabled(self) -> bool:
+        settings = await self._get_settings()
+        return bool(settings.get("autolearn", True))
+
+    async def _get_server_info(self) -> str:
+        settings = await self._get_settings()
+        return str(settings.get("server_info", ""))
+
+    async def _get_handoff_ping(self) -> str:
+        settings = await self._get_settings()
+        return str(settings.get("handoff_ping", ""))
+
+    async def _get_routes(self) -> dict:
+        doc = await self.coll.find_one({"_id": "routes"})
+        return dict(doc.get("items", {})) if doc else {}
+
+    async def _save_routes(self, routes: dict) -> None:
         await self.coll.update_one(
-            {"_id": "settings"},
-            {"$set": {"enabled": enabled}},
+            {"_id": "routes"},
+            {"$set": {"items": routes}},
             upsert=True,
         )
 
-    async def _get_saved_model(self):
-        doc = await self.coll.find_one({"_id": "settings"})
-        return doc.get("model") if doc else None
+    async def _get_learned_items(self) -> list[str]:
+        doc = await self.coll.find_one({"_id": "knowledge"})
+        return list(doc.get("items", [])) if doc else []
 
-    async def _set_saved_model(self, model: str) -> None:
-        self._resolved_model = model
+    async def _add_learned_item(self, entry: str) -> int:
+        entry = entry.strip()
+        items = await self._get_learned_items()
+        if entry and entry not in items:
+            items.append(entry)
+            items = items[-60:]
+            await self.coll.update_one(
+                {"_id": "knowledge"},
+                {"$set": {"items": items}},
+                upsert=True,
+            )
+        return len(items)
+
+    async def _remove_learned_item(self, index_1_based: int):
+        items = await self._get_learned_items()
+        if index_1_based < 1 or index_1_based > len(items):
+            return None
+        removed = items.pop(index_1_based - 1)
         await self.coll.update_one(
-            {"_id": "settings"},
-            {"$set": {"model": model}},
+            {"_id": "knowledge"},
+            {"$set": {"items": items}},
             upsert=True,
         )
+        return removed
+
+    # -------------------- MODEL DISCOVERY & GROQ CALLS --------------------
 
     def _discover_groq_model(self) -> str:
-        """Query Groq's /models endpoint to pick a valid active chat model."""
         models_resp = self.client.models.list()
         available = [
             m.id
@@ -104,9 +196,9 @@ class AITickets(commands.Cog):
 
     async def _get_model(self, force_refresh: bool = False) -> str:
         if not force_refresh:
-            saved = await self._get_saved_model()
-            if saved:
-                return saved
+            settings = await self._get_settings()
+            if settings.get("model"):
+                return settings["model"]
             if self.env_model:
                 return self.env_model
             if self._resolved_model:
@@ -116,61 +208,103 @@ class AITickets(commands.Cog):
         self._resolved_model = discovered
         return discovered
 
-    async def _build_conversation_context(self, thread, latest_text: str) -> str:
-        history_lines = []
-        try:
-            async for msg in thread.channel.history(limit=10, oldest_first=False):
-                if msg.embeds:
-                    emb = msg.embeds[0]
-                    author = emb.author.name if emb.author and emb.author.name else "Message"
-                    desc = (emb.description or "").strip()
-                    if desc:
-                        history_lines.append(f"{author}: {desc}")
-                elif msg.content and not msg.content.startswith(self.bot.prefix):
-                    history_lines.append(f"{msg.author.display_name}: {msg.content.strip()}")
-        except Exception:
-            pass
-
-        history_lines.reverse()
-        if history_lines:
-            context_block = "\n".join(history_lines[-6:])
-            return (
-                f"User: {thread.recipient}\n"
-                f"Recent Ticket History:\n{context_block}\n\n"
-                f"Latest User Message:\n{latest_text}"
-            )
-        return f"User: {thread.recipient}\nUser Message:\n{latest_text}"
-
-    def _call_groq(self, model: str, prompt: str) -> str:
-        res = self.client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
+    def _call_groq(self, model: str, system_msg: str, user_msg: str, json_mode: bool = False) -> str:
+        kwargs = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
             ],
-            temperature=0.4,
-            max_tokens=450,
-        )
+            "temperature": 0.2,
+            "max_tokens": 500,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        res = self.client.chat.completions.create(**kwargs)
         return (res.choices[0].message.content or "").strip()
 
-    async def _generate_with_retry(self, prompt: str) -> str:
-        """Retry automatically on 429 rate limits or 404 deprecated models."""
+    async def _generate_with_retry(self, system_msg: str, user_msg: str, json_mode: bool = False) -> str:
         model = await self._get_model()
         delays = [3, 8, 15]
 
         for attempt in range(len(delays) + 1):
             try:
-                return await asyncio.to_thread(self._call_groq, model, prompt)
+                return await asyncio.to_thread(self._call_groq, model, system_msg, user_msg, json_mode)
             except Exception as exc:
                 err = str(exc).lower()
                 if ("404" in err or "model_not_found" in err or "does not exist" in err) and attempt == 0:
                     model = await self._get_model(force_refresh=True)
-                    await self._set_saved_model(model)
+                    self._resolved_model = model
+                    await self._update_settings({"model": model})
                     continue
                 if ("429" in err or "rate_limit" in err) and attempt < len(delays):
                     await asyncio.sleep(delays[attempt])
                     continue
                 raise
+
+    # -------------------- SNIPPET, CATEGORY & TRANSCRIPT HELPERS --------------------
+
+    def _get_modmail_snippet_text(self, snippet_name: str) -> str | None:
+        if not snippet_name:
+            return None
+        snippets = getattr(self.bot, "snippets", None) or {}
+        key = snippet_name.lower().strip()
+        val = snippets.get(key)
+        if not val:
+            return None
+        if isinstance(val, str):
+            return val
+        return getattr(val, "content", None) or getattr(val, "text", None)
+
+    async def _move_thread_to_category(self, thread, category_id: int) -> str | None:
+        if not category_id:
+            return None
+        guild = thread.channel.guild
+        target_cat = guild.get_channel(int(category_id))
+        if isinstance(target_cat, discord.CategoryChannel) and thread.channel.category_id != target_cat.id:
+            await thread.channel.edit(category=target_cat, reason="AI Ticket Workflow Routing")
+            return target_cat.name
+        return None
+
+    async def _read_channel_transcript(self, channel, limit: int = 20) -> list[str]:
+        lines = []
+        try:
+            async for msg in channel.history(limit=limit, oldest_first=False):
+                if msg.embeds:
+                    emb = msg.embeds[0]
+                    title = (emb.title or "").strip()
+                    author = emb.author.name if emb.author and emb.author.name else title or "Message"
+                    desc = (emb.description or "").strip()
+                    if desc:
+                        lines.append(f"{author}: {desc}")
+                elif msg.content and not msg.content.startswith(self.bot.prefix):
+                    lines.append(f"{msg.author.display_name}: {msg.content.strip()}")
+        except Exception:
+            pass
+        lines.reverse()
+        return lines
+
+    async def _extract_and_save_from_channel(self, channel) -> str | None:
+        if not self.client:
+            return None
+        lines = await self._read_channel_transcript(channel, limit=25)
+        if len(lines) < 2:
+            return None
+
+        transcript = "\n".join(lines[-20:])
+        extracted = await self._generate_with_retry(
+            LEARN_EXTRACTOR_PROMPT,
+            f"Ticket Transcript:\n{transcript}",
+            json_mode=False,
+        )
+        cleaned = extracted.strip().lstrip("-• ").strip()
+        if not cleaned or cleaned.upper() == "NONE":
+            return None
+
+        await self._add_learned_item(cleaned)
+        return cleaned
+
+    # -------------------- AUTO-REPLY & WORKFLOW EXECUTION --------------------
 
     def _queue_user_message(self, thread, text: str) -> None:
         text = text.strip()
@@ -178,16 +312,69 @@ class AITickets(commands.Cog):
             return
 
         chan_id = thread.channel.id
-        self._pending_messages.setdefault(chan_id, []).append(text)
+        if chan_id in self._mod_active_channels:
+            return
 
+        self._pending_messages.setdefault(chan_id, []).append(text)
         existing = self._pending_tasks.get(chan_id)
         if existing and not existing.done():
             existing.cancel()
 
         self._pending_tasks[chan_id] = asyncio.create_task(self._flush_after_delay(thread))
 
-    async def _deliver_reply(self, thread, reply_text: str) -> None:
-        """Send reply to the user's DM and log it in the Modmail thread channel."""
+    def _parse_ai_decision(self, raw_text: str) -> dict:
+        try:
+            data = json.loads(raw_text)
+            if isinstance(data, dict):
+                return {
+                    "route": str(data.get("route", "none")).lower().strip(),
+                    "needs_staff": bool(data.get("needs_staff", False)),
+                    "reply": str(data.get("reply", "")).strip(),
+                }
+        except Exception:
+            pass
+        return {"route": "none", "needs_staff": False, "reply": raw_text.strip()}
+
+    async def _deliver_reply(self, thread, decision: dict, routes: dict) -> None:
+        route_key = decision.get("route", "none")
+        route_cfg = routes.get(route_key)
+        needs_staff = bool(decision.get("needs_staff", False))
+        reply_text = decision.get("reply", "")
+
+        used_snippet_name = None
+        moved_cat_name = None
+        ping_text = None
+
+        if route_cfg:
+            needs_staff = True
+            snippet_name = (route_cfg.get("snippet") or "").strip()
+            snippet_text = self._get_modmail_snippet_text(snippet_name)
+            if snippet_text:
+                reply_text = snippet_text
+                used_snippet_name = snippet_name
+
+            cat_id = route_cfg.get("category_id")
+            if cat_id:
+                try:
+                    moved_cat_name = await self._move_thread_to_category(thread, cat_id)
+                except Exception as exc:
+                    await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
+
+            # Pause AI on this thread so human staff take over cleanly
+            self._mod_active_channels.add(thread.channel.id)
+
+            role_id = route_cfg.get("role_id")
+            if role_id:
+                ping_text = f"<@&{role_id}>"
+
+        if not ping_text and needs_staff:
+            default_ping = await self._get_handoff_ping()
+            if default_ping:
+                ping_text = default_ping
+
+        if not reply_text:
+            return
+
         trimmed = reply_text[:1900]
         now = datetime.now(timezone.utc)
         mod_color = getattr(self.bot, "mod_color", discord.Color.blurple())
@@ -207,13 +394,29 @@ class AITickets(commands.Cog):
 
         await thread.recipient.send(embed=user_embed)
 
+        status_bits = []
+        if route_cfg:
+            status_bits.append(f"Route: `{route_key}`")
+        if used_snippet_name:
+            status_bits.append(f"Snippet: `{used_snippet_name}`")
+        if moved_cat_name:
+            status_bits.append(f"Moved to: `{moved_cat_name}`")
+
+        title = (
+            "AI Workflow Triggered (Staff Handoff)"
+            if route_cfg
+            else ("AI Auto-Reply (Needs Staff)" if needs_staff else "AI Auto-Reply Sent")
+        )
         log_embed = discord.Embed(
-            title="AI Auto-Reply Sent",
+            title=title,
             description=trimmed,
-            color=discord.Color.green(),
+            color=discord.Color.orange() if needs_staff else discord.Color.green(),
             timestamp=now,
         )
-        await thread.channel.send(embed=log_embed)
+        if status_bits:
+            log_embed.set_footer(text=" • ".join(status_bits))
+
+        await thread.channel.send(content=ping_text, embed=log_embed)
 
     async def _flush_after_delay(self, thread) -> None:
         chan_id = thread.channel.id
@@ -224,76 +427,270 @@ class AITickets(commands.Cog):
 
         messages = self._pending_messages.pop(chan_id, [])
         self._pending_tasks.pop(chan_id, None)
-        if not messages:
+        if not messages or chan_id in self._mod_active_channels:
+            return
+        if not await self._is_enabled() or OpenAI is None or not self.client:
             return
 
-        if not await self._is_enabled():
-            return
-        if OpenAI is None:
-            await thread.channel.send(
-                "⚠️ `openai` package not found. Restart bot or run: "
-                "`pip install --disable-pip-version-check -U --prefix /home/container/.local openai`"
-            )
-            return
-        if not self.client:
-            await thread.channel.send("⚠️ `GROQ_API_KEY` is not set in the environment.")
-            return
-
+        history_lines = await self._read_channel_transcript(thread.channel, limit=10)
         combined_text = "\n".join(messages)
-        prompt = await self._build_conversation_context(thread, combined_text)
+        if history_lines:
+            context_block = "\n".join(history_lines[-6:])
+            prompt = (
+                f"User: {thread.recipient}\n"
+                f"Recent Ticket History:\n{context_block}\n\n"
+                f"Latest User Message:\n{combined_text}"
+            )
+        else:
+            prompt = f"User: {thread.recipient}\nUser Message:\n{combined_text}"
+
+        server_info = await self._get_server_info()
+        learned_items = await self._get_learned_items()
+        routes = await self._get_routes()
+        system_prompt = build_system_prompt(server_info, learned_items, routes)
 
         try:
             async with thread.channel.typing():
-                reply_text = await self._generate_with_retry(prompt)
+                raw_reply = await self._generate_with_retry(system_prompt, prompt, json_mode=True)
         except Exception as exc:
             await thread.channel.send(f"⚠️ Groq auto-reply failed: `{exc}`")
             return
 
-        if reply_text:
-            try:
-                await self._deliver_reply(thread, reply_text)
-            except Exception as exc:
-                await thread.channel.send(f"⚠️ Could not DM user AI reply: `{exc}`")
+        decision = self._parse_ai_decision(raw_reply)
+        try:
+            await self._deliver_reply(thread, decision, routes)
+        except Exception as exc:
+            await thread.channel.send(f"⚠️ Could not DM user AI reply: `{exc}`")
+
+    # -------------------- STAFF COMMANDS --------------------
 
     @commands.group(name="aiticket", aliases=["ai"], invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
     async def aiticket(self, ctx):
-        """Show AI auto-responder status and commands."""
+        """Show AI status and all Discord configuration commands."""
         enabled = await self._is_enabled()
-        status = "ON" if enabled else "OFF"
-        pkg_ok = OpenAI is not None
-        key_status = "Configured" if self.api_key else "Missing `GROQ_API_KEY`"
+        autolearn = await self._is_autolearn_enabled()
+        learned = await self._get_learned_items()
+        routes = await self._get_routes()
+        info = await self._get_server_info()
         current_model = await self._get_model() if self.client else "N/A"
+        p = ctx.prefix
         await ctx.send(
-            f"**AI Auto-Responder (Groq):** `{status}` | Model: `{current_model}` | "
-            f"`openai` pkg: `{'OK' if pkg_ok else 'Missing'}` | Key: `{key_status}`\n"
-            f"Commands: `{ctx.prefix}aiticket toggle`, `{ctx.prefix}aiticket on`, "
-            f"`{ctx.prefix}aiticket off`, `{ctx.prefix}aiticket model <name>`"
+            f"**AI Auto-Responder:** `{'ON' if enabled else 'OFF'}` | "
+            f"**Auto-Learn:** `{'ON' if autolearn else 'OFF'}` | "
+            f"**Model:** `{current_model}`\n"
+            f"**Server Info:** `{'Set' if info else 'Not set'}` | "
+            f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}`\n\n"
+            f"**Setup & Training Commands:**\n"
+            f"• `{p}aiticket toggle` / `on` / `off` — Turn AI auto-replies on or off\n"
+            f"• `{p}aiticket info <text>` — Set server/game overview & rules\n"
+            f"• `{p}aiticket teach <fact>` — Teach the AI a rule, FAQ, or link\n"
+            f"• `{p}aiticket learn` — Extract & save the Q&A from this ticket\n"
+            f"• `{p}aiticket memory` / `forget <#>` — View or delete learned facts\n"
+            f"• `{p}aiticket route add <name> <snippet|none> <category_id|none> <role_id|none> <trigger description>`\n"
+            f"• `{p}aiticket routes` / `route remove <name>` — View or delete workflow routes\n"
+            f"• `{p}aiticket ping <role_id|none>` — Set default staff ping on escalation"
         )
 
     @aiticket.command(name="toggle")
     @commands.has_permissions(manage_messages=True)
     async def aiticket_toggle(self, ctx):
         new_state = not await self._is_enabled()
-        await self._set_enabled(new_state)
+        await self._update_settings({"enabled": new_state})
         await ctx.send(f"AI Auto-Responder is now **{'ON' if new_state else 'OFF'}**.")
 
     @aiticket.command(name="on", aliases=["enable"])
     @commands.has_permissions(manage_messages=True)
     async def aiticket_on(self, ctx):
-        await self._set_enabled(True)
+        await self._update_settings({"enabled": True})
         await ctx.send("AI Auto-Responder is now **ON**.")
 
     @aiticket.command(name="off", aliases=["disable"])
     @commands.has_permissions(manage_messages=True)
     async def aiticket_off(self, ctx):
-        await self._set_enabled(False)
+        await self._update_settings({"enabled": False})
         await ctx.send("AI Auto-Responder is now **OFF**.")
+
+    @aiticket.command(name="info")
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_info(self, ctx, *, text: str = None):
+        """View or set your server/group/game overview & rules."""
+        if not text:
+            current = await self._get_server_info()
+            if not current:
+                await ctx.send(f"No server info set yet. Run `{ctx.prefix}aiticket info <your server/game info and rules>`.")
+            else:
+                await ctx.send(f"**Current Server & Rules Info:**\n{current[:1900]}")
+            return
+        await self._update_settings({"server_info": text.strip()})
+        await ctx.send("✅ Updated base server/game info & rules in database!")
+
+    @aiticket.command(name="ping")
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_ping(self, ctx, role_id: str = None):
+        """Set default staff role ID to ping on escalations (or 'none' to clear)."""
+        if not role_id:
+            current = await self._get_handoff_ping()
+            await ctx.send(f"Default staff escalation ping: {current if current else '`None`'}")
+            return
+        if role_id.lower() in ("none", "off", "clear"):
+            await self._update_settings({"handoff_ping": ""})
+            await ctx.send("Cleared default staff escalation ping.")
+            return
+        clean_id = "".join(ch for ch in role_id if ch.isdigit())
+        if not clean_id:
+            await ctx.send("Please provide a valid Role ID (or `none`).")
+            return
+        ping_str = f"<@&{clean_id}>"
+        await self._update_settings({"handoff_ping": ping_str})
+        await ctx.send(f"✅ Default staff escalation ping set to {ping_str}.")
+
+    @aiticket.group(name="route", aliases=["routes"], invoke_without_command=True)
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_route(self, ctx):
+        """List all configured workflow routes."""
+        routes = await self._get_routes()
+        if not routes:
+            p = ctx.prefix
+            await ctx.send(
+                "No workflow routes set yet.\n"
+                f"Add one with:\n`{p}aiticket route add appeal appeal 123456789012345678 none User wants to appeal a ban, mute, or warn`"
+            )
+            return
+        lines = []
+        for name, cfg in routes.items():
+            snip = cfg.get("snippet") or "None"
+            snip_status = "OK" if self._get_modmail_snippet_text(snip) else ("N/A" if snip == "None" else "Not found")
+            cat_id = cfg.get("category_id")
+            cat_obj = ctx.guild.get_channel(int(cat_id)) if cat_id else None
+            cat_str = f"`{cat_obj.name}`" if cat_obj else (f"`{cat_id}` (missing)" if cat_id else "None")
+            role_id = cfg.get("role_id")
+            role_str = f"<@&{role_id}>" if role_id else "None"
+            desc = cfg.get("description", "")
+            lines.append(
+                f"• **{name}** — Snippet: `{snip}` ({snip_status}) | Category: {cat_str} | Ping: {role_str}\n"
+                f"  *Trigger:* {desc}"
+            )
+        await ctx.send("**Configured AI Workflow Routes:**\n" + "\n".join(lines)[:1900])
+
+    @aiticket_route.command(name="add", aliases=["set", "create"])
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_route_add(
+        self,
+        ctx,
+        name: str,
+        snippet: str,
+        category_id: str,
+        role_id: str,
+        *,
+        description: str,
+    ):
+        """Add or update a workflow route. Use 'none' to skip snippet, category_id, or role_id."""
+        key = name.lower().strip()
+        snip_val = None if snippet.lower() == "none" else snippet.strip()
+
+        cat_digits = "".join(ch for ch in category_id if ch.isdigit())
+        cat_val = int(cat_digits) if (category_id.lower() != "none" and cat_digits) else None
+
+        role_digits = "".join(ch for ch in role_id if ch.isdigit())
+        role_val = int(role_digits) if (role_id.lower() != "none" and role_digits) else None
+
+        routes = await self._get_routes()
+        routes[key] = {
+            "snippet": snip_val,
+            "category_id": cat_val,
+            "role_id": role_val,
+            "description": description.strip(),
+        }
+        await self._save_routes(routes)
+
+        snip_note = (
+            f"`{snip_val}` ({'found' if self._get_modmail_snippet_text(snip_val) else 'warning: snippet not found yet'})"
+            if snip_val
+            else "`None`"
+        )
+        cat_obj = ctx.guild.get_channel(cat_val) if cat_val else None
+        cat_note = f"`{cat_obj.name}` (`{cat_val}`)" if cat_obj else (f"`{cat_val}` (warning: category not found)" if cat_val else "`None`")
+
+        await ctx.send(
+            f"✅ Saved route **`{key}`**:\n"
+            f"• **Snippet:** {snip_note}\n"
+            f"• **Move to Category:** {cat_note}\n"
+            f"• **Staff Ping:** {f'<@&{role_val}>' if role_val else '`None`'}\n"
+            f"• **Trigger:** {description.strip()}"
+        )
+
+    @aiticket_route.command(name="remove", aliases=["delete", "del"])
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_route_remove(self, ctx, name: str):
+        """Remove a workflow route by name."""
+        key = name.lower().strip()
+        routes = await self._get_routes()
+        if key not in routes:
+            await ctx.send(f"Route `{key}` not found. Check `{ctx.prefix}aiticket routes`.")
+            return
+        del routes[key]
+        await self._save_routes(routes)
+        await ctx.send(f"🗑️ Removed workflow route **`{key}`**.")
+
+    @aiticket.command(name="teach")
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_teach(self, ctx, *, info: str):
+        count = await self._add_learned_item(info)
+        await ctx.send(f"✅ Saved to AI memory (total learned items: **{count}**):\n> {info}")
+
+    @aiticket.command(name="learn")
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_learn(self, ctx):
+        if not self.client:
+            await ctx.send("⚠️ `GROQ_API_KEY` is not configured.")
+            return
+        async with ctx.typing():
+            try:
+                learned = await self._extract_and_save_from_channel(ctx.channel)
+            except Exception as exc:
+                await ctx.send(f"⚠️ Failed to learn from this ticket: `{exc}`")
+                return
+
+        if not learned:
+            await ctx.send(
+                "ℹ️ Nothing reusable found to save. "
+                f"You can still teach it manually with `{ctx.prefix}aiticket teach <info>`."
+            )
+            return
+
+        await ctx.send(f"🧠 Learned from this ticket and saved:\n> {learned}")
+
+    @aiticket.command(name="autolearn")
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_autolearn(self, ctx):
+        new_state = not await self._is_autolearn_enabled()
+        await self._update_settings({"autolearn": new_state})
+        await ctx.send(f"Auto-Learn on ticket close is now **{'ON' if new_state else 'OFF'}**.")
+
+    @aiticket.command(name="memory", aliases=["list"])
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_memory(self, ctx):
+        items = await self._get_learned_items()
+        if not items:
+            await ctx.send(f"AI memory is empty. Use `{ctx.prefix}aiticket teach <info>` to add facts!")
+            return
+        lines = [f"**{i}.** {item}" for i, item in enumerate(items, start=1)]
+        text = "\n".join(lines)
+        await ctx.send(f"**Learned Knowledge ({len(items)}):**\n{text[:1900]}")
+
+    @aiticket.command(name="forget", aliases=["delete", "remove"])
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_forget(self, ctx, index: int):
+        removed = await self._remove_learned_item(index)
+        if not removed:
+            await ctx.send(f"Invalid number. Check `{ctx.prefix}aiticket memory` first.")
+            return
+        await ctx.send(f"🗑️ Removed item **#{index}**:\n> {removed}")
 
     @aiticket.command(name="model")
     @commands.has_permissions(manage_messages=True)
     async def aiticket_model(self, ctx, model_name: str = None):
-        """Set a specific Groq model or pass 'auto' to auto-detect."""
         if not model_name:
             current = await self._get_model() if self.client else "N/A"
             await ctx.send(f"Current Groq model: `{current}`")
@@ -304,11 +701,15 @@ class AITickets(commands.Cog):
                 {"$unset": {"model": ""}},
                 upsert=True,
             )
+            self._resolved_model = None
             discovered = await self._get_model(force_refresh=True)
             await ctx.send(f"Groq model reset to auto-detect (`{discovered}`).")
             return
-        await self._set_saved_model(model_name)
+        self._resolved_model = model_name
+        await self._update_settings({"model": model_name})
         await ctx.send(f"Groq model updated to `{model_name}`.")
+
+    # -------------------- MODMAIL EVENTS --------------------
 
     @commands.Cog.listener()
     async def on_thread_ready(self, thread, creator, category, initial_message):
@@ -317,8 +718,24 @@ class AITickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_thread_reply(self, thread, from_mod, message, anonymous, plain):
-        if not from_mod and message:
+        if from_mod:
+            self._mod_active_channels.add(thread.channel.id)
+            return
+        if message:
             self._queue_user_message(thread, message.content or "")
+
+    @commands.Cog.listener()
+    async def on_thread_close(self, thread, closer, silent, delete_channel, message, scheduled):
+        chan_id = thread.channel.id
+        had_mod_reply = chan_id in self._mod_active_channels
+        self._mod_active_channels.discard(chan_id)
+
+        if not had_mod_reply or not await self._is_autolearn_enabled():
+            return
+        try:
+            await self._extract_and_save_from_channel(thread.channel)
+        except Exception:
+            pass
 
 
 async def setup(bot):
