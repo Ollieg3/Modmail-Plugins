@@ -1,43 +1,17 @@
 import os
 import sys
 import asyncio
-import subprocess
+from types import SimpleNamespace
 from discord.ext import commands
 
 _LOCAL_SITE = "/home/container/.local/lib/python3.14/site-packages"
 if os.path.isdir(_LOCAL_SITE) and _LOCAL_SITE not in sys.path:
     sys.path.insert(0, _LOCAL_SITE)
 
-
-def _load_openai():
-    try:
-        from openai import OpenAI
-        return OpenAI
-    except ImportError:
-        try:
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "-q",
-                    "--prefix",
-                    "/home/container/.local",
-                    "openai>=1.0.0",
-                ],
-                check=True,
-            )
-            if os.path.isdir(_LOCAL_SITE) and _LOCAL_SITE not in sys.path:
-                sys.path.insert(0, _LOCAL_SITE)
-            from openai import OpenAI
-            return OpenAI
-        except Exception:
-            return None
-
-
-OpenAI = _load_openai()
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 
 SYSTEM_PROMPT = """You are the official support assistant for this Discord server.
@@ -46,7 +20,6 @@ You are replying directly to a member via Modmail DMs.
 - Help answer their question or guide them on what information to provide for staff.
 - Do not make up server rules, grant permissions, or promise ban/mute appeals—if a human moderator is needed, let them know a staff member will review their ticket shortly."""
 
-# Preferred order when auto-selecting an available Groq text model
 PREFERRED_MODEL_HINTS = (
     "llama-4-maverick",
     "llama-4-scout",
@@ -56,6 +29,15 @@ PREFERRED_MODEL_HINTS = (
     "llama-3.1-8b-instant",
     "llama",
 )
+
+
+def _make_reply_message(content: str):
+    """Modmail's thread.reply() expects a message-like object with content/attachments/stickers."""
+    return SimpleNamespace(
+        content=content,
+        attachments=[],
+        stickers=[],
+    )
 
 
 class AITickets(commands.Cog):
@@ -189,7 +171,6 @@ class AITickets(commands.Cog):
                 return await asyncio.to_thread(self._call_groq, model, prompt)
             except Exception as exc:
                 err = str(exc).lower()
-                # If the model was deprecated/not found, auto-discover an active model and retry
                 if ("404" in err or "model_not_found" in err or "does not exist" in err) and attempt == 0:
                     model = await self._get_model(force_refresh=True)
                     await self._set_saved_model(model)
@@ -229,7 +210,8 @@ class AITickets(commands.Cog):
             return
         if OpenAI is None:
             await thread.channel.send(
-                "⚠️ Could not load/install `openai`. Check container pip/network access."
+                "⚠️ `openai` package not found. Restart bot or run: "
+                "`pip install --disable-pip-version-check -U --prefix /home/container/.local openai`"
             )
             return
         if not self.client:
@@ -247,9 +229,9 @@ class AITickets(commands.Cog):
             return
 
         if reply_text:
+            fake_msg = _make_reply_message(reply_text[:1900])
             await thread.reply(
-                self.bot.user,
-                reply_text[:1900],
+                fake_msg,
                 anonymous=self.anonymous_reply,
             )
 
