@@ -30,6 +30,7 @@ class AuthLogviewer(commands.Cog):
         self.coll = bot.plugin_db.get_partition(self)
         self.runner: Optional[web.AppRunner] = None
         self.site: Optional[web.TCPSite] = None
+        self._webserver_task = None
         self._original_logs_cmd = None
 
         # Config & plugin settings state
@@ -41,10 +42,20 @@ class AuthLogviewer(commands.Cog):
     async def cog_load(self):
         await self._load_settings()
         self._hook_logs_command()
-        self.bot.loop.create_task(self._start_webserver())
+        self._webserver_task = self.bot.loop.create_task(self._start_webserver())
+        self._webserver_task.add_done_callback(self._on_webserver_task_done)
+
+    def _on_webserver_task_done(self, task):
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc:
+            logger.error("AuthLogviewer background task crashed", exc_info=exc)
 
     async def cog_unload(self):
         self._unhook_logs_command()
+        if self._webserver_task and not self._webserver_task.done():
+            self._webserver_task.cancel()
         if self.runner:
             await self.runner.cleanup()
             logger.info("AuthLogviewer web server stopped.")
@@ -56,17 +67,31 @@ class AuthLogviewer(commands.Cog):
     async def _load_settings(self):
         doc = await self.coll.find_one({"_id": "config"})
         if not doc:
-            key = Fernet.generate_key()
             doc = {
                 "_id": "config",
-                "fernet_key": key.decode("utf-8"),
+                "fernet_key": Fernet.generate_key().decode("utf-8"),
                 "settings": {},
                 "category_locks": {},
                 "base_viewer_roles": [],
             }
             await self.coll.insert_one(doc)
 
-        self.fernet_key = doc["fernet_key"].encode("utf-8")
+        raw_key = doc.get("fernet_key")
+        key_bytes = raw_key.encode("utf-8") if isinstance(raw_key, str) else raw_key
+        try:
+            if not key_bytes:
+                raise ValueError("Empty Fernet key")
+            Fernet(key_bytes)
+            self.fernet_key = key_bytes
+        except Exception:
+            logger.warning("Invalid or missing Fernet key in DB; generating a new one.")
+            self.fernet_key = Fernet.generate_key()
+            await self.coll.update_one(
+                {"_id": "config"},
+                {"$set": {"fernet_key": self.fernet_key.decode("utf-8")}},
+                upsert=True,
+            )
+
         self.plugin_settings = dict(doc.get("settings", {}))
         self.category_locks = doc.get("category_locks", {})
         self.base_viewer_roles = [int(r) for r in doc.get("base_viewer_roles", [])]
@@ -90,6 +115,8 @@ class AuthLogviewer(commands.Cog):
             or self.bot.config.get(key)
             or os.getenv(key.upper())
         )
+        if not val and key == "logviewer_port":
+            val = os.getenv("SERVER_PORT") or os.getenv("PORT")
         return str(val).strip() if val else default
 
     def _can_member_view_log(self, member: Optional[discord.Member], log_doc: dict) -> bool:
@@ -216,7 +243,7 @@ class AuthLogviewer(commands.Cog):
 
         if not key_clean:
             cur_url = self._get_config_val("log_url", "") or "*Not set*"
-            cur_port = self._get_config_val("logviewer_port", "25251")
+            cur_port = self._get_config_val("logviewer_port", "") or "*Not set (using host SERVER_PORT if available)*"
             cur_secret = "✅ Set" if self._get_config_val("oauth_client_secret") else "❌ Not set"
             return await ctx.send(
                 "**Logviewer Config (`-logviewerconfig <key> <value>`)**\n"
@@ -239,7 +266,7 @@ class AuthLogviewer(commands.Cog):
             try:
                 int(cleaned_val)
             except ValueError:
-                return await ctx.send("`logviewer_port` must be a valid number, e.g. `25251`.")
+                return await ctx.send("`logviewer_port` must be a valid port number.")
 
         self.plugin_settings[key_clean] = cleaned_val
         await self._save_settings()
@@ -251,7 +278,7 @@ class AuthLogviewer(commands.Cog):
                 pass
 
         display_val = "••••••••" if key_clean == "oauth_client_secret" else f"`{cleaned_val}`"
-        await ctx.send(f"✅ Saved `{key_clean}` = {display_val}. Run `-plugins reload logviewer` to apply.")
+        await ctx.send(f"✅ Saved `{key_clean}` = {display_val}. Run `-plugins update` or restart the bot to apply.")
 
     @commands.command(name="logviewer")
     @checks.has_permissions(PermissionLevel.ADMINISTRATOR)
@@ -259,15 +286,16 @@ class AuthLogviewer(commands.Cog):
         """Shows setup status and the exact Discord OAuth2 Redirect URI to copy-paste."""
         log_url = self._get_config_val("log_url", "").rstrip("/")
         secret_set = bool(self._get_config_val("oauth_client_secret"))
-        port = self._get_config_val("logviewer_port", "25251")
+        port = self._get_config_val("logviewer_port", "")
 
         url_status = f"✅ `{log_url}`" if log_url else "❌ Missing — run `-logviewerconfig log_url https://your-domain.com`"
         secret_status = "✅ Configured" if secret_set else "❌ Missing — run `-logviewerconfig oauth_client_secret YOUR_SECRET` (in DMs!)"
+        port_status = f"✅ `{port}`" if port else "❌ Missing — run `-logviewerconfig logviewer_port <your-host-port>`"
         callback_uri = f"`{log_url}/callback`" if log_url else "*Set `log_url` first to see your Callback URL*"
 
         embed = discord.Embed(
             title="Auth Logviewer Setup Status",
-            color=discord.Color.green() if (log_url and secret_set) else discord.Color.orange(),
+            color=discord.Color.green() if (log_url and secret_set and port) else discord.Color.orange(),
         )
         embed.add_field(name="1. Public URL (`log_url`)", value=url_status, inline=False)
         embed.add_field(name="2. OAuth2 Client Secret", value=secret_status, inline=False)
@@ -276,8 +304,8 @@ class AuthLogviewer(commands.Cog):
             value=f"Paste this into **OAuth2 -> Redirects**:\n{callback_uri}",
             inline=False,
         )
-        embed.add_field(name="Web Server Port", value=f"`{port}` (change via `-logviewerconfig logviewer_port <port>`)", inline=False)
-        embed.set_footer(text="After changing log_url or port, run: -plugins reload logviewer")
+        embed.add_field(name="4. Web Server Port (`logviewer_port`)", value=port_status, inline=False)
+        embed.set_footer(text="After changing log_url or port, run: -plugins update or restart the bot")
         await ctx.send(embed=embed)
 
     @commands.command(name="locklog")
@@ -365,25 +393,37 @@ class AuthLogviewer(commands.Cog):
     # ------------------------------------------------------------------
 
     async def _start_webserver(self):
-        await self.bot.wait_until_ready()
+        try:
+            await self.bot.wait_until_ready()
 
-        app = web.Application()
-        setup_session(app, EncryptedCookieStorage(self.fernet_key, cookie_name="modmail_auth"))
+            port_str = self._get_config_val("logviewer_port", "")
+            if not port_str:
+                logger.warning(
+                    "AuthLogviewer web server not started: no port configured. "
+                    "Set one with `-logviewerconfig logviewer_port <port>` or via SERVER_PORT."
+                )
+                return
 
-        app.router.add_get("/", self.handle_index)
-        app.router.add_get("/login", self.handle_login)
-        app.router.add_get("/callback", self.handle_callback)
-        app.router.add_get("/logout", self.handle_logout)
-        app.router.add_get("/logs/{key}", self.handle_view_log)
+            port = int(port_str)
+            host = self._get_config_val("logviewer_host", "0.0.0.0")
 
-        host = self._get_config_val("logviewer_host", "0.0.0.0")
-        port = int(self._get_config_val("logviewer_port", "25251"))
+            app = web.Application()
+            setup_session(app, EncryptedCookieStorage(self.fernet_key, cookie_name="modmail_auth"))
 
-        self.runner = web.AppRunner(app)
-        await self.runner.setup()
-        self.site = web.TCPSite(self.runner, host, port)
-        await self.site.start()
-        logger.info(f"AuthLogviewer listening on http://{host}:{port}")
+            app.router.add_get("/", self.handle_index)
+            app.router.add_get("/login", self.handle_login)
+            app.router.add_get("/callback", self.handle_callback)
+            app.router.add_get("/logout", self.handle_logout)
+            app.router.add_get("/logs/{key}", self.handle_view_log)
+
+            self.runner = web.AppRunner(app)
+            await self.runner.setup()
+            self.site = web.TCPSite(self.runner, host, port)
+            await self.site.start()
+            logger.info(f"AuthLogviewer listening on http://{host}:{port}")
+        except Exception:
+            logger.exception("AuthLogviewer failed to start web server")
+            raise
 
     def _get_redirect_uri(self, request: web.Request) -> str:
         log_url = self._get_config_val("log_url", "").rstrip("/")
