@@ -463,10 +463,12 @@ class CustomLogviewer(commands.Cog):
             return f"@{user.display_name}"
         return f"User ({uid})"
 
-    def format_category_name(self, cat_key: str | None) -> str:
+    def format_category_name(self, cat_key: str | None) -> str | None:
         if not cat_key:
-            return "General"
+            return None
         raw = str(cat_key).strip()
+        if not raw:
+            return None
         if raw.isdigit():
             cid = int(raw)
             for guild in self.get_target_guilds():
@@ -602,12 +604,13 @@ class CustomLogviewer(commands.Cog):
                 title = self.extract_log_title(log_doc)
                 cat_key = self.extract_category_key(log_doc)
                 cat_name = self.format_category_name(cat_key)
-                search_text = f"{lid} {title} {cat_name} {cat_key or ''}"
+                tag_html = f'<span class="cat-tag">{html.escape(cat_name)}</span>' if cat_name else ""
+                search_text = f"{lid} {title} {cat_name or ''} {cat_key or ''}"
                 items.append(
                     f'<a class="log-item" href="/logs/{html.escape(lid)}" data-search="{html.escape(search_text)}">'
                     f'<div><div class="log-title">{html.escape(title)}</div>'
                     f'<div class="log-meta">ID: {html.escape(lid)}</div></div>'
-                    f'<span class="cat-tag">{html.escape(cat_name)}</span></a>'
+                    f"{tag_html}</a>"
                 )
 
         list_html = (
@@ -709,6 +712,7 @@ class CustomLogviewer(commands.Cog):
 
         title = self.extract_log_title(log_doc)
         cat_name = self.format_category_name(self.extract_category_key(log_doc))
+        tag_html = f'<span class="cat-tag">{html.escape(cat_name)}</span>' if cat_name else ""
         recipient_id = extract_recipient_id(log_doc)
         messages = log_doc.get("messages", [])
         msg_cards = []
@@ -794,7 +798,7 @@ class CustomLogviewer(commands.Cog):
             '<a class="back-link" href="/">← Back to logs</a>'
             '<div class="toolbar">'
             f'<div><h2>{html.escape(title)}</h2><div class="log-meta">Log ID: {html.escape(log_id)}</div></div>'
-            f'<span class="cat-tag">{html.escape(cat_name)}</span>'
+            f"{tag_html}"
             "</div>"
             + toggle_bar
             + (
@@ -832,7 +836,7 @@ class CustomLogviewer(commands.Cog):
         if locks:
             lock_lines = []
             for cat_key, rule in locks.items():
-                cat_label = self.format_category_name(cat_key)
+                cat_label = self.format_category_name(cat_key) or cat_key
                 r_list = (
                     ", ".join(self.format_role_name(r) for r in rule.get("roles", []))
                     or "*None*"
@@ -892,7 +896,7 @@ class CustomLogviewer(commands.Cog):
             {"$addToSet": {f"category_locks.{category_key}.roles": role_id}},
             upsert=True,
         )
-        cat_label = self.format_category_name(category_key)
+        cat_label = self.format_category_name(category_key) or category_key
         await ctx.send(
             f"Locked **{cat_label}** (`{category_key}`) to include {self.format_role_name(role_id)}."
         )
@@ -905,7 +909,7 @@ class CustomLogviewer(commands.Cog):
             {"$addToSet": {f"category_locks.{category_key}.users": user_id}},
             upsert=True,
         )
-        cat_label = self.format_category_name(category_key)
+        cat_label = self.format_category_name(category_key) or category_key
         await ctx.send(
             f"Locked **{cat_label}** (`{category_key}`) to include {self.format_user_name(user_id)}."
         )
