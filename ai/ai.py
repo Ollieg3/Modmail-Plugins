@@ -1,7 +1,43 @@
 import os
+import sys
 import asyncio
+import subprocess
 from discord.ext import commands
-from openai import OpenAI
+
+_LOCAL_SITE = "/home/container/.local/lib/python3.14/site-packages"
+if os.path.isdir(_LOCAL_SITE) and _LOCAL_SITE not in sys.path:
+    sys.path.insert(0, _LOCAL_SITE)
+
+
+def _load_openai():
+    try:
+        from openai import OpenAI
+        return OpenAI
+    except ImportError:
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "-q",
+                    "--prefix",
+                    "/home/container/.local",
+                    "openai>=1.0.0",
+                ],
+                check=True,
+            )
+            if os.path.isdir(_LOCAL_SITE) and _LOCAL_SITE not in sys.path:
+                sys.path.insert(0, _LOCAL_SITE)
+            from openai import OpenAI
+            return OpenAI
+        except Exception:
+            return None
+
+
+OpenAI = _load_openai()
 
 
 SYSTEM_PROMPT = """You are the official support assistant for this Discord server.
@@ -16,14 +52,13 @@ class AITickets(commands.Cog):
         self.bot = bot
         self.coll = bot.api.get_plugin_partition(self)
         self.api_key = os.getenv("GROQ_API_KEY")
-        # Fast free-tier Groq model (30 RPM free, no credit card needed)
         self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
         self.client = (
             OpenAI(
                 api_key=self.api_key,
                 base_url="https://api.groq.com/openai/v1",
             )
-            if self.api_key
+            if (OpenAI and self.api_key)
             else None
         )
 
@@ -124,7 +159,15 @@ class AITickets(commands.Cog):
         if not messages:
             return
 
-        if not await self._is_enabled() or not self.client:
+        if not await self._is_enabled():
+            return
+        if OpenAI is None:
+            await thread.channel.send(
+                "⚠️ Could not load/install `openai`. Check container pip/network access."
+            )
+            return
+        if not self.client:
+            await thread.channel.send("⚠️ `GROQ_API_KEY` is not set in the environment.")
             return
 
         combined_text = "\n".join(messages)
@@ -150,9 +193,11 @@ class AITickets(commands.Cog):
         """Show AI auto-responder status and commands."""
         enabled = await self._is_enabled()
         status = "ON" if enabled else "OFF"
-        key_status = "Configured" if self.client else "Missing `GROQ_API_KEY`"
+        pkg_ok = OpenAI is not None
+        key_status = "Configured" if self.api_key else "Missing `GROQ_API_KEY`"
         await ctx.send(
-            f"**AI Auto-Responder (Groq):** `{status}` | Model: `{self.model}` | Key: `{key_status}`\n"
+            f"**AI Auto-Responder (Groq):** `{status}` | Model: `{self.model}` | "
+            f"`openai` pkg: `{'OK' if pkg_ok else 'Missing'}` | Key: `{key_status}`\n"
             f"Use `{ctx.prefix}aiticket toggle`, `{ctx.prefix}aiticket on`, or `{ctx.prefix}aiticket off`."
         )
 
