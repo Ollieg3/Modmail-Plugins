@@ -1,8 +1,7 @@
 import html
 import logging
 import os
-from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 from urllib.parse import urlencode
 
 import discord
@@ -33,7 +32,8 @@ class AuthLogviewer(commands.Cog):
         self.site: Optional[web.TCPSite] = None
         self._original_logs_cmd = None
 
-        # Config defaults
+        # Config & plugin settings state
+        self.plugin_settings: dict[str, str] = {}
         self.category_locks: dict[str, list[int]] = {}
         self.base_viewer_roles: list[int] = []
         self.fernet_key: Optional[bytes] = None
@@ -60,12 +60,14 @@ class AuthLogviewer(commands.Cog):
             doc = {
                 "_id": "config",
                 "fernet_key": key.decode("utf-8"),
+                "settings": {},
                 "category_locks": {},
                 "base_viewer_roles": [],
             }
             await self.coll.insert_one(doc)
 
         self.fernet_key = doc["fernet_key"].encode("utf-8")
+        self.plugin_settings = dict(doc.get("settings", {}))
         self.category_locks = doc.get("category_locks", {})
         self.base_viewer_roles = [int(r) for r in doc.get("base_viewer_roles", [])]
 
@@ -74,6 +76,7 @@ class AuthLogviewer(commands.Cog):
             {"_id": "config"},
             {
                 "$set": {
+                    "settings": self.plugin_settings,
                     "category_locks": self.category_locks,
                     "base_viewer_roles": [str(r) for r in self.base_viewer_roles],
                 }
@@ -82,7 +85,11 @@ class AuthLogviewer(commands.Cog):
         )
 
     def _get_config_val(self, key: str, default: str = "") -> str:
-        val = self.bot.config.get(key) or os.getenv(key.upper())
+        val = (
+            self.plugin_settings.get(key)
+            or self.bot.config.get(key)
+            or os.getenv(key.upper())
+        )
         return str(val).strip() if val else default
 
     def _can_member_view_log(self, member: Optional[discord.Member], log_doc: dict) -> bool:
@@ -120,7 +127,7 @@ class AuthLogviewer(commands.Cog):
         return False
 
     # ------------------------------------------------------------------
-    # Modmail Event Hooks & Discord ?logs Protection
+    # Modmail Event Hooks & Discord logs Protection
     # ------------------------------------------------------------------
 
     @commands.Cog.listener()
@@ -200,6 +207,52 @@ class AuthLogviewer(commands.Cog):
     # Setup Status & Staff Commands for Role Locking
     # ------------------------------------------------------------------
 
+    @commands.command(name="logviewerconfig")
+    @checks.has_permissions(PermissionLevel.ADMINISTRATOR)
+    async def logviewer_config(self, ctx, key: str = None, *, value: str = None):
+        """Set or view plugin settings: log_url, logviewer_port, oauth_client_secret."""
+        valid_keys = {"log_url", "logviewer_port", "oauth_client_secret"}
+        key_clean = key.lower().strip() if key else None
+
+        if not key_clean:
+            cur_url = self._get_config_val("log_url", "") or "*Not set*"
+            cur_port = self._get_config_val("logviewer_port", "25251")
+            cur_secret = "✅ Set" if self._get_config_val("oauth_client_secret") else "❌ Not set"
+            return await ctx.send(
+                "**Logviewer Config (`-logviewerconfig <key> <value>`)**\n"
+                f"• `log_url`: `{cur_url}`\n"
+                f"• `logviewer_port`: `{cur_port}`\n"
+                f"• `oauth_client_secret`: {cur_secret}\n"
+                "*Tip: Set `oauth_client_secret` in DMs so it isn't posted in public channels.*"
+            )
+
+        if key_clean not in valid_keys:
+            return await ctx.send(f"Invalid key `{key}`. Valid keys: `log_url`, `logviewer_port`, `oauth_client_secret`.")
+
+        if not value:
+            return await ctx.send(f"Provide a value: `-logviewerconfig {key_clean} <value>`")
+
+        cleaned_val = value.strip()
+        if key_clean == "log_url":
+            cleaned_val = cleaned_val.rstrip("/")
+        elif key_clean == "logviewer_port":
+            try:
+                int(cleaned_val)
+            except ValueError:
+                return await ctx.send("`logviewer_port` must be a valid number, e.g. `25251`.")
+
+        self.plugin_settings[key_clean] = cleaned_val
+        await self._save_settings()
+
+        if key_clean == "oauth_client_secret" and ctx.guild:
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
+
+        display_val = "••••••••" if key_clean == "oauth_client_secret" else f"`{cleaned_val}`"
+        await ctx.send(f"✅ Saved `{key_clean}` = {display_val}. Run `-plugins reload logviewer` to apply.")
+
     @commands.command(name="logviewer")
     @checks.has_permissions(PermissionLevel.ADMINISTRATOR)
     async def logviewer_status(self, ctx):
@@ -208,8 +261,8 @@ class AuthLogviewer(commands.Cog):
         secret_set = bool(self._get_config_val("oauth_client_secret"))
         port = self._get_config_val("logviewer_port", "25251")
 
-        url_status = f"✅ `{log_url}`" if log_url else "❌ Missing — run `-config set log_url https://your-domain.com`"
-        secret_status = "✅ Configured" if secret_set else "❌ Missing — run `-config set oauth_client_secret YOUR_SECRET` (in DMs!)"
+        url_status = f"✅ `{log_url}`" if log_url else "❌ Missing — run `-logviewerconfig log_url https://your-domain.com`"
+        secret_status = "✅ Configured" if secret_set else "❌ Missing — run `-logviewerconfig oauth_client_secret YOUR_SECRET` (in DMs!)"
         callback_uri = f"`{log_url}/callback`" if log_url else "*Set `log_url` first to see your Callback URL*"
 
         embed = discord.Embed(
@@ -223,7 +276,7 @@ class AuthLogviewer(commands.Cog):
             value=f"Paste this into **OAuth2 -> Redirects**:\n{callback_uri}",
             inline=False,
         )
-        embed.add_field(name="Web Server Port", value=f"`{port}` (change via `-config set logviewer_port <port>`)", inline=False)
+        embed.add_field(name="Web Server Port", value=f"`{port}` (change via `-logviewerconfig logviewer_port <port>`)", inline=False)
         embed.set_footer(text="After changing log_url or port, run: -plugins reload logviewer")
         await ctx.send(embed=embed)
 
