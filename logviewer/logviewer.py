@@ -89,6 +89,12 @@ body {
   border-radius: 999px;
   font-size: 0.85rem;
 }
+.user-link {
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 600;
+}
+.user-link:hover { color: var(--accent); }
 .dot {
   width: 8px;
   height: 8px;
@@ -151,6 +157,46 @@ body {
   margin-bottom: 14px;
 }
 .toolbar h2 { margin: 0; font-size: 1.25rem; }
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.stat-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--accent);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.stat-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 700;
+}
+.stat-value {
+  font-size: 1.5rem;
+  font-weight: 800;
+  color: var(--text);
+  margin-top: 2px;
+}
+.profile-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 16px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.profile-name {
+  margin: 0;
+  font-size: 1.45rem;
+}
 .transcript-bar {
   display: flex;
   align-items: center;
@@ -389,6 +435,7 @@ class CustomLogviewer(commands.Cog):
         self.secret = os.getenv("LOGVIEWER_SESSION_SECRET") or secrets.token_urlsafe(32)
 
         self.sessions = {}
+        self.oauth_states = {}
         self.runner = None
         self.site = None
         self.http_session = None
@@ -397,6 +444,7 @@ class CustomLogviewer(commands.Cog):
         self.http_session = aiohttp.ClientSession()
         app = web.Application()
         app.router.add_get("/", self.handle_index)
+        app.router.add_get("/profile", self.handle_profile)
         app.router.add_get("/login", self.handle_login)
         app.router.add_get("/logout", self.handle_logout)
         app.router.add_get("/callback", self.handle_callback)
@@ -414,6 +462,14 @@ class CustomLogviewer(commands.Cog):
             await self.runner.cleanup()
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
+
+    def _safe_next_path(self, candidate: str | None) -> str:
+        if not candidate:
+            return "/"
+        path = candidate.strip()
+        if path.startswith("/") and not path.startswith("//"):
+            return path
+        return "/"
 
     async def get_config(self):
         doc = await self.config_coll.find_one({"_id": "settings"})
@@ -504,6 +560,33 @@ class CustomLogviewer(commands.Cog):
                 return f"Ticket — {name}"
         return f"Log #{log_doc.get('_id')}"
 
+    def classify_message(self, m: dict, recipient_id: str | None) -> tuple[bool, bool, str, str]:
+        author_obj = m.get("author") or {}
+        author_id_raw = m.get("author_id") or author_obj.get("id") or author_obj.get("_id")
+        author_id = str(author_id_raw).strip() if author_id_raw is not None else ""
+        author_name = str(
+            author_obj.get("name")
+            or author_obj.get("username")
+            or m.get("author_name")
+            or "Unknown"
+        ).strip()
+
+        msg_type = str(m.get("type") or "").lower()
+        is_internal = bool(m.get("internal") or msg_type in {"internal", "system", "note"})
+        is_opener = bool(recipient_id and author_id and author_id == recipient_id)
+        explicit_user_msg = msg_type in {"user", "user_message", "dm", "incoming", "ticket_user"}
+        explicit_staff_msg = msg_type in {"thread_message", "staff", "reply", "outgoing"} or bool(
+            author_obj.get("mod") or author_obj.get("staff")
+        )
+
+        is_staff = bool(
+            not is_internal
+            and not is_opener
+            and not explicit_user_msg
+            and explicit_staff_msg
+        )
+        return is_internal, is_staff, author_id, author_name
+
     async def get_member_roles(self, discord_user_id: int) -> set[int]:
         guilds = self.get_target_guilds()
         if not guilds:
@@ -561,7 +644,7 @@ class CustomLogviewer(commands.Cog):
             username = html.escape(user.get("global_name") or user.get("username") or "Staff")
             nav_right = (
                 f'<div class="user-pill"><span class="dot"></span>'
-                f"<span>{username}</span>"
+                f'<a class="user-link" href="/profile">{username}</a>'
                 f'<a class="ghost-btn" href="/logout">Logout</a></div>'
             )
         else:
@@ -598,6 +681,9 @@ class CustomLogviewer(commands.Cog):
         uid = int(user["id"])
         cursor = self.logs_coll.find().sort("_id", -1).limit(50)
         items = []
+        staff_msg_total = 0
+        internal_msg_total = 0
+
         async for log_doc in cursor:
             if await self.can_view_log(uid, log_doc):
                 lid = str(log_doc.get("_id"))
@@ -606,12 +692,29 @@ class CustomLogviewer(commands.Cog):
                 cat_name = self.format_category_name(cat_key)
                 tag_html = f'<span class="cat-tag">{html.escape(cat_name)}</span>' if cat_name else ""
                 search_text = f"{lid} {title} {cat_name or ''} {cat_key or ''}"
+
+                recipient_id = extract_recipient_id(log_doc)
+                for m in log_doc.get("messages", []):
+                    is_int, is_stf, _, _ = self.classify_message(m, recipient_id)
+                    if is_int:
+                        internal_msg_total += 1
+                    elif is_stf:
+                        staff_msg_total += 1
+
                 items.append(
                     f'<a class="log-item" href="/logs/{html.escape(lid)}" data-search="{html.escape(search_text)}">'
                     f'<div><div class="log-title">{html.escape(title)}</div>'
                     f'<div class="log-meta">ID: {html.escape(lid)}</div></div>'
                     f"{tag_html}</a>"
                 )
+
+        stats_html = (
+            '<div class="stats-grid">'
+            f'<div class="stat-box"><div class="stat-label">Accessible Logs</div><div class="stat-value">{len(items)}</div></div>'
+            f'<div class="stat-box"><div class="stat-label">Staff Replies</div><div class="stat-value">{staff_msg_total}</div></div>'
+            f'<div class="stat-box"><div class="stat-label">Internal Notes</div><div class="stat-value">{internal_msg_total}</div></div>'
+            "</div>"
+        )
 
         list_html = (
             '<div class="log-list">' + "".join(items) + "</div>"
@@ -621,11 +724,81 @@ class CustomLogviewer(commands.Cog):
         body = (
             '<div class="toolbar"><h2>Recent Accessible Logs</h2>'
             '<input id="logSearch" class="search-input" type="search" placeholder="Search log ID, title, or category...">'
-            "</div>" + list_html
+            "</div>" + stats_html + list_html
         )
         return await self.render_page("Logs", body, user=user)
 
+    async def handle_profile(self, request):
+        user = self.get_session_user(request)
+        if not user:
+            resp = web.HTTPFound("/login")
+            resp.set_cookie("lv_next", request.path_qs, httponly=True, samesite="Lax", max_age=300)
+            raise resp
+
+        uid = int(user["id"])
+        uid_str = str(uid)
+        display_name = html.escape(user.get("global_name") or user.get("username") or "Staff")
+        handle_names = {
+            str(n).strip().lower()
+            for n in (user.get("username"), user.get("global_name"))
+            if n and str(n).strip()
+        }
+
+        cfg = await self.get_config()
+        member_roles = await self.get_member_roles(uid)
+        exec_roles = {int(r) for r in cfg.get("exec_roles", [])}
+        if member_roles & exec_roles:
+            access_badge = "Executive Access"
+        elif cfg.get("category_locks"):
+            access_badge = "Category / Role Scoped"
+        else:
+            access_badge = "Staff Access"
+
+        tickets_responded = 0
+        staff_replies = 0
+        internal_notes = 0
+
+        cursor = self.logs_coll.find().sort("_id", -1).limit(250)
+        async for log_doc in cursor:
+            recipient_id = extract_recipient_id(log_doc)
+            user_participated = False
+            for m in log_doc.get("messages", []):
+                is_int, is_stf, author_id, author_name = self.classify_message(m, recipient_id)
+                matches_user = (author_id == uid_str) or (
+                    not author_id and author_name.lower() in handle_names
+                )
+                if matches_user and (is_stf or is_int):
+                    user_participated = True
+                    if is_int:
+                        internal_notes += 1
+                    else:
+                        staff_replies += 1
+            if user_participated:
+                tickets_responded += 1
+
+        body = (
+            '<a class="back-link" href="/">← Back to logs</a>'
+            '<div class="profile-header">'
+            f'<div><h2 class="profile-name">{display_name}</h2>'
+            '<div class="log-meta">Modmail Staff Profile</div></div>'
+            f'<span class="cat-tag">{html.escape(access_badge)}</span>'
+            "</div>"
+            '<div class="stats-grid">'
+            f'<div class="stat-box"><div class="stat-label">Tickets Responded</div><div class="stat-value">{tickets_responded}</div></div>'
+            f'<div class="stat-box"><div class="stat-label">Staff Replies</div><div class="stat-value">{staff_replies}</div></div>'
+            f'<div class="stat-box"><div class="stat-label">Internal Notes</div><div class="stat-value">{internal_notes}</div></div>'
+            "</div>"
+            '<p class="log-meta">Activity stats are calculated from recent stored ticket transcripts in MongoDB.</p>'
+        )
+        return await self.render_page("Profile", body, user=user)
+
     async def handle_login(self, request):
+        next_path = self._safe_next_path(
+            request.query.get("next") or request.cookies.get("lv_next")
+        )
+        state_token = secrets.token_urlsafe(16)
+        self.oauth_states[state_token] = next_path
+
         redirect_uri = f"{self.base_url}/callback"
         params = urlencode(
             {
@@ -633,6 +806,7 @@ class CustomLogviewer(commands.Cog):
                 "response_type": "code",
                 "scope": "identify",
                 "redirect_uri": redirect_uri,
+                "state": state_token,
             }
         )
         raise web.HTTPFound(f"https://discord.com/oauth2/authorize?{params}")
@@ -643,6 +817,7 @@ class CustomLogviewer(commands.Cog):
             self.sessions.pop(token, None)
         response = web.HTTPFound("/")
         response.del_cookie("lv_session")
+        response.del_cookie("lv_next")
         raise response
 
     async def handle_callback(self, request):
@@ -653,6 +828,11 @@ class CustomLogviewer(commands.Cog):
                 "<h2>Missing OAuth Code</h2><p>No authorization code was returned by Discord.</p>",
                 status=400,
             )
+
+        state_token = request.query.get("state") or ""
+        next_path = self._safe_next_path(
+            self.oauth_states.pop(state_token, None) or request.cookies.get("lv_next")
+        )
 
         redirect_uri = f"{self.base_url}/callback"
         data = {
@@ -683,14 +863,17 @@ class CustomLogviewer(commands.Cog):
 
         session_token = secrets.token_urlsafe(24)
         self.sessions[session_token] = user_data
-        response = web.HTTPFound("/")
+        response = web.HTTPFound(next_path)
         response.set_cookie("lv_session", session_token, httponly=True, samesite="Lax")
+        response.del_cookie("lv_next")
         raise response
 
     async def handle_view_log(self, request):
         user = self.get_session_user(request)
         if not user:
-            raise web.HTTPFound("/login")
+            resp = web.HTTPFound("/login")
+            resp.set_cookie("lv_next", request.path_qs, httponly=True, samesite="Lax", max_age=300)
+            raise resp
 
         log_id = request.match_info["log_id"]
         log_doc = await self.logs_coll.find_one({"_id": log_id})
@@ -719,32 +902,8 @@ class CustomLogviewer(commands.Cog):
         internal_count = 0
 
         for m in messages:
-            author_obj = m.get("author") or {}
-            author_id_raw = (
-                m.get("author_id")
-                or author_obj.get("id")
-                or author_obj.get("_id")
-            )
-            author_id = str(author_id_raw).strip() if author_id_raw is not None else ""
-
-            author = html.escape(
-                str(author_obj.get("name") or author_obj.get("username") or "Unknown")
-            )
-            msg_type = str(m.get("type") or "").lower()
-            is_internal = bool(m.get("internal") or msg_type in {"internal", "system", "note"})
-
-            is_opener = bool(recipient_id and author_id and author_id == recipient_id)
-            explicit_user_msg = msg_type in {"user", "user_message", "dm", "incoming", "ticket_user"}
-            explicit_staff_msg = msg_type in {"thread_message", "staff", "reply", "outgoing"} or bool(
-                author_obj.get("mod") or author_obj.get("staff")
-            )
-
-            is_staff = bool(
-                not is_internal
-                and not is_opener
-                and not explicit_user_msg
-                and explicit_staff_msg
-            )
+            is_internal, is_staff, _, author_raw = self.classify_message(m, recipient_id)
+            author = html.escape(author_raw)
             if is_internal:
                 internal_count += 1
 
