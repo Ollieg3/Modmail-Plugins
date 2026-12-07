@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 import html
 import os
+import re
 import secrets
 from urllib.parse import urlencode
 
@@ -7,6 +9,10 @@ import aiohttp
 from aiohttp import web
 from discord.ext import commands
 
+
+DEFAULT_ACCENT = "#FB5204"
+DEFAULT_ACCENT_HOVER = "#e04800"
+HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 BASE_CSS = """
 :root {
@@ -66,6 +72,13 @@ body {
   padding: 4px 9px;
   border-radius: 6px;
   text-transform: uppercase;
+}
+.brand-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--border);
 }
 .user-pill {
   display: flex;
@@ -201,8 +214,8 @@ body {
 .log-meta { font-size: 0.8rem; color: var(--muted); }
 .cat-tag {
   background: var(--accent-soft);
-  color: #ff8c57;
-  border: 1px solid rgba(251, 82, 4, 0.35);
+  color: var(--accent);
+  border: 1px solid var(--accent);
   padding: 3px 9px;
   border-radius: 999px;
   font-size: 0.76rem;
@@ -288,6 +301,67 @@ if (internalToggle) {
 """
 
 
+def normalize_hex_color(raw: str) -> str | None:
+    val = raw.strip()
+    if not val.startswith("#"):
+        val = f"#{val}"
+    if not HEX_COLOR_RE.match(val):
+        return None
+    if len(val) == 4:
+        val = "#" + "".join(ch * 2 for ch in val[1:])
+    return val.upper()
+
+
+def darken_hex(hex_color: str, factor: float = 0.86) -> str:
+    r = max(0, min(255, int(int(hex_color[1:3], 16) * factor)))
+    g = max(0, min(255, int(int(hex_color[3:5], 16) * factor)))
+    b = max(0, min(255, int(int(hex_color[5:7], 16) * factor)))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def hex_to_rgba(hex_color: str, alpha: float = 0.14) -> str:
+    r = int(hex_color[1:3], 16)
+    g = int(hex_color[3:5], 16)
+    b = int(hex_color[5:7], 16)
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def format_short_timestamp(raw_ts) -> str:
+    if raw_ts is None or raw_ts == "":
+        return ""
+    dt = None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts
+    elif isinstance(raw_ts, (int, float)):
+        ts_val = float(raw_ts)
+        if ts_val > 1e12:
+            ts_val /= 1000.0
+        try:
+            dt = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+        except Exception:
+            return str(raw_ts)
+    else:
+        s = str(raw_ts).strip()
+        if not s:
+            return ""
+        try:
+            iso_s = s.replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso_s)
+        except ValueError:
+            # Fallback for strings like "2026-12-07 08:42:19"
+            m = re.search(r"(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2})", s)
+            if m:
+                try:
+                    dt = datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}")
+                except ValueError:
+                    return f"{m.group(1)} {m.group(2)}"
+            return s
+
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%b %d %H:%M")
+
+
 class CustomLogviewer(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -337,6 +411,8 @@ class CustomLogviewer(commands.Cog):
             "allowed_roles": [],
             "allowed_users": [],
             "category_locks": {},
+            "accent_color": DEFAULT_ACCENT,
+            "logo_url": None,
         }
 
     def get_session_user(self, request):
@@ -402,9 +478,24 @@ class CustomLogviewer(commands.Cog):
         allowed_roles = {int(r) for r in cfg.get("allowed_roles", [])}
         return (discord_user_id in allowed_users) or bool(member_roles & allowed_roles)
 
-    def render_page(
+    async def render_page(
         self, title: str, body_html: str, user: dict | None = None, status: int = 200
     ) -> web.Response:
+        cfg = await self.get_config()
+        accent = normalize_hex_color(str(cfg.get("accent_color") or DEFAULT_ACCENT)) or DEFAULT_ACCENT
+        accent_hover = darken_hex(accent)
+        accent_soft = hex_to_rgba(accent, 0.14)
+
+        logo_url = str(cfg.get("logo_url") or "").strip()
+        if logo_url.startswith(("https://", "http://")):
+            brand_icon = f'<img class="brand-logo" src="{html.escape(logo_url)}" alt="Logo">'
+        else:
+            brand_icon = '<span class="brand-badge">GKX</span>'
+
+        theme_override = (
+            f":root {{ --accent: {accent}; --accent-hover: {accent_hover}; --accent-soft: {accent_soft}; }}"
+        )
+
         esc_title = html.escape(title)
         if user:
             username = html.escape(user.get("global_name") or user.get("username") or "Staff")
@@ -421,9 +512,9 @@ class CustomLogviewer(commands.Cog):
             '<html lang="en"><head><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
             f"<title>{esc_title} — GKX Modmail</title>",
-            f"<style>{BASE_CSS}</style></head><body>",
+            f"<style>{BASE_CSS}\n{theme_override}</style></head><body>",
             '<header class="topbar"><div class="topbar-inner">',
-            '<a class="brand" href="/"><span class="brand-badge">GKX</span><span>Modmail Logviewer</span></a>',
+            f'<a class="brand" href="/">{brand_icon}<span>Modmail Logviewer</span></a>',
             nav_right,
             '</div></header><main class="container"><div class="card">',
             body_html,
@@ -442,7 +533,7 @@ class CustomLogviewer(commands.Cog):
                 '<a class="btn" href="/login">Login with Discord</a>'
                 "</div>"
             )
-            return self.render_page("Login", body, user=None)
+            return await self.render_page("Login", body, user=None)
 
         uid = int(user["id"])
         cursor = self.logs_coll.find().sort("_id", -1).limit(50)
@@ -470,7 +561,7 @@ class CustomLogviewer(commands.Cog):
             '<input id="logSearch" class="search-input" type="search" placeholder="Search log ID, title, or category...">'
             "</div>" + list_html
         )
-        return self.render_page("Logs", body, user=user)
+        return await self.render_page("Logs", body, user=user)
 
     async def handle_login(self, request):
         redirect_uri = f"{self.base_url}/callback"
@@ -495,7 +586,7 @@ class CustomLogviewer(commands.Cog):
     async def handle_callback(self, request):
         code = request.query.get("code")
         if not code:
-            return self.render_page(
+            return await self.render_page(
                 "Error",
                 "<h2>Missing OAuth Code</h2><p>No authorization code was returned by Discord.</p>",
                 status=400,
@@ -511,7 +602,7 @@ class CustomLogviewer(commands.Cog):
         }
         async with self.http_session.post("https://discord.com/api/oauth2/token", data=data) as resp:
             if resp.status != 200:
-                return self.render_page(
+                return await self.render_page(
                     "Error",
                     "<h2>OAuth Token Exchange Failed</h2><p>Check OAUTH2_CLIENT_ID, OAUTH2_CLIENT_SECRET, and your redirect URL.</p>",
                     status=400,
@@ -521,7 +612,7 @@ class CustomLogviewer(commands.Cog):
         headers = {"Authorization": f"Bearer {token_data['access_token']}"}
         async with self.http_session.get("https://discord.com/api/users/@me", headers=headers) as resp:
             if resp.status != 200:
-                return self.render_page(
+                return await self.render_page(
                     "Error",
                     "<h2>Discord User Fetch Failed</h2><p>Unable to load your Discord profile.</p>",
                     status=400,
@@ -547,7 +638,7 @@ class CustomLogviewer(commands.Cog):
                 f"<p>No ticket log matched ID <code>{html.escape(log_id)}</code>.</p>"
                 '<a class="btn btn-sm" href="/">Back to Logs</a>'
             )
-            return self.render_page("Not Found", not_found_html, user=user, status=404)
+            return await self.render_page("Not Found", not_found_html, user=user, status=404)
 
         if not await self.can_view_log(int(user["id"]), log_doc):
             denied_html = (
@@ -555,7 +646,7 @@ class CustomLogviewer(commands.Cog):
                 "<p>You do not have permission to view ticket logs in this category.</p>"
                 '<a class="btn btn-sm" href="/">Back to Logs</a>'
             )
-            return self.render_page("Access Denied", denied_html, user=user, status=403)
+            return await self.render_page("Access Denied", denied_html, user=user, status=403)
 
         title = self.extract_log_title(log_doc)
         cat = self.extract_category_key(log_doc) or "General"
@@ -577,7 +668,8 @@ class CustomLogviewer(commands.Cog):
             if is_internal:
                 internal_count += 1
 
-            timestamp = html.escape(str(m.get("timestamp") or ""))
+            short_ts = format_short_timestamp(m.get("timestamp"))
+            timestamp = html.escape(short_ts)
             content = html.escape(str(m.get("content") or ""))
 
             attachments = m.get("attachments") or []
@@ -635,13 +727,49 @@ class CustomLogviewer(commands.Cog):
                 else '<p class="empty">No messages recorded in this log.</p>'
             )
         )
-        return self.render_page(title, body, user=user)
+        return await self.render_page(title, body, user=user)
 
     @commands.group(name="loglock", invoke_without_command=True)
     @commands.is_owner()
     async def loglock(self, ctx):
-        """Manage viewer access and category locks."""
-        await ctx.send("Subcommands: `allowuser`, `allowrole`, `lockrole`, `lockuser`, `unlock`")
+        """Manage viewer access, category locks, and theme settings."""
+        await ctx.send(
+            "Subcommands: `status`, `allowuser`, `allowrole`, `lockrole`, `lockuser`, `unlock`, "
+            "`setlogo`, `resetlogo`, `setcolor`, `resetcolor`"
+        )
+
+    @loglock.command(name="status", aliases=["list"])
+    @commands.is_owner()
+    async def status(self, ctx):
+        """Show active permissions, category locks, and appearance settings."""
+        cfg = await self.get_config()
+        users = cfg.get("allowed_users", [])
+        roles = cfg.get("allowed_roles", [])
+        locks = cfg.get("category_locks", {})
+        color = cfg.get("accent_color") or DEFAULT_ACCENT
+        logo = cfg.get("logo_url") or "Default GKX badge"
+
+        users_str = ", ".join(f"`{u}`" for u in users) if users else "*None*"
+        roles_str = ", ".join(f"`{r}`" for r in roles) if roles else "*None*"
+
+        if locks:
+            lock_lines = []
+            for cat_key, rule in locks.items():
+                r_list = ", ".join(f"`{r}`" for r in rule.get("roles", [])) or "*None*"
+                u_list = ", ".join(f"`{u}`" for u in rule.get("users", [])) or "*None*"
+                lock_lines.append(f"• **`{cat_key}`** — Roles: {r_list} | Users: {u_list}")
+            locks_block = "\n".join(lock_lines)
+        else:
+            locks_block = "*None*"
+
+        msg = (
+            "**Logviewer Access & Restrictions**\n"
+            f"**General Allowed Users:** {users_str}\n"
+            f"**General Allowed Roles:** {roles_str}\n"
+            f"**Accent Color:** `{color}` | **Logo:** `{logo}`\n\n"
+            f"**Category Locks:**\n{locks_block}"
+        )
+        await ctx.send(msg)
 
     @loglock.command(name="allowuser")
     @commands.is_owner()
@@ -691,6 +819,53 @@ class CustomLogviewer(commands.Cog):
             {"$unset": {f"category_locks.{category_key}": ""}},
         )
         await ctx.send(f"Removed category lock for `{category_key}`.")
+
+    @loglock.command(name="setlogo")
+    @commands.is_owner()
+    async def setlogo(self, ctx, url: str):
+        clean_url = url.strip().strip("<>")
+        if not clean_url.startswith(("https://", "http://")):
+            await ctx.send("Please provide a valid `http://` or `https://` image URL.")
+            return
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$set": {"logo_url": clean_url}},
+            upsert=True,
+        )
+        await ctx.send(f"Updated header logo URL to `{clean_url}`.")
+
+    @loglock.command(name="resetlogo")
+    @commands.is_owner()
+    async def resetlogo(self, ctx):
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$unset": {"logo_url": ""}},
+        )
+        await ctx.send("Reset header logo back to the default `GKX` badge.")
+
+    @loglock.command(name="setcolor")
+    @commands.is_owner()
+    async def setcolor(self, ctx, hex_color: str):
+        normalized = normalize_hex_color(hex_color)
+        if not normalized:
+            await ctx.send("Please provide a valid hex color like `#FB5204` or `#00A8FF`.")
+            return
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$set": {"accent_color": normalized}},
+            upsert=True,
+        )
+        await ctx.send(f"Updated accent color to `{normalized}`.")
+
+    @loglock.command(name="resetcolor")
+    @commands.is_owner()
+    async def resetcolor(self, ctx):
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$set": {"accent_color": DEFAULT_ACCENT}},
+            upsert=True,
+        )
+        await ctx.send(f"Reset accent color to default `{DEFAULT_ACCENT}`.")
 
 
 async def setup(bot):
