@@ -46,13 +46,25 @@ You are replying directly to a member via Modmail DMs.
 - Help answer their question or guide them on what information to provide for staff.
 - Do not make up server rules, grant permissions, or promise ban/mute appeals—if a human moderator is needed, let them know a staff member will review their ticket shortly."""
 
+# Preferred order when auto-selecting an available Groq text model
+PREFERRED_MODEL_HINTS = (
+    "llama-4-maverick",
+    "llama-4-scout",
+    "gpt-oss-120b",
+    "gpt-oss-20b",
+    "qwen",
+    "llama-3.1-8b-instant",
+    "llama",
+)
+
 
 class AITickets(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.coll = bot.api.get_plugin_partition(self)
         self.api_key = os.getenv("GROQ_API_KEY")
-        self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        self.env_model = os.getenv("GROQ_MODEL")
+        self._resolved_model = None
         self.client = (
             OpenAI(
                 api_key=self.api_key,
@@ -62,7 +74,7 @@ class AITickets(commands.Cog):
             else None
         )
 
-        # True = hides bot/mod name in user DMs (like ?areply)
+        # True = hides bot/mod name in user DMs (like -areply)
         self.anonymous_reply = True
         # Waits 5s to bundle rapid consecutive user messages into 1 API call
         self.debounce_seconds = 5.0
@@ -82,6 +94,53 @@ class AITickets(commands.Cog):
             {"$set": {"enabled": enabled}},
             upsert=True,
         )
+
+    async def _get_saved_model(self):
+        doc = await self.coll.find_one({"_id": "settings"})
+        return doc.get("model") if doc else None
+
+    async def _set_saved_model(self, model: str) -> None:
+        self._resolved_model = model
+        await self.coll.update_one(
+            {"_id": "settings"},
+            {"$set": {"model": model}},
+            upsert=True,
+        )
+
+    def _discover_groq_model(self) -> str:
+        """Query Groq's /models endpoint to pick a valid active chat model."""
+        models_resp = self.client.models.list()
+        available = [
+            m.id
+            for m in getattr(models_resp, "data", [])
+            if getattr(m, "active", True)
+            and not any(
+                skip in m.id.lower()
+                for skip in ("whisper", "guard", "tts", "embed", "safeguard")
+            )
+        ]
+        if not available:
+            return "llama-3.1-8b-instant"
+
+        for hint in PREFERRED_MODEL_HINTS:
+            for mid in available:
+                if hint in mid.lower():
+                    return mid
+        return available[0]
+
+    async def _get_model(self, force_refresh: bool = False) -> str:
+        if not force_refresh:
+            saved = await self._get_saved_model()
+            if saved:
+                return saved
+            if self.env_model:
+                return self.env_model
+            if self._resolved_model:
+                return self._resolved_model
+
+        discovered = await asyncio.to_thread(self._discover_groq_model)
+        self._resolved_model = discovered
+        return discovered
 
     async def _build_conversation_context(self, thread, latest_text: str) -> str:
         history_lines = []
@@ -108,9 +167,9 @@ class AITickets(commands.Cog):
             )
         return f"User: {thread.recipient}\nUser Message:\n{latest_text}"
 
-    def _call_groq(self, prompt: str) -> str:
+    def _call_groq(self, model: str, prompt: str) -> str:
         res = self.client.chat.completions.create(
-            model=self.model,
+            model=model,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
@@ -121,13 +180,20 @@ class AITickets(commands.Cog):
         return (res.choices[0].message.content or "").strip()
 
     async def _generate_with_retry(self, prompt: str) -> str:
-        """Retry automatically if Groq ever hits a 429 rate limit."""
+        """Retry automatically on 429 rate limits or 404 deprecated models."""
+        model = await self._get_model()
         delays = [3, 8, 15]
+
         for attempt in range(len(delays) + 1):
             try:
-                return await asyncio.to_thread(self._call_groq, prompt)
+                return await asyncio.to_thread(self._call_groq, model, prompt)
             except Exception as exc:
                 err = str(exc).lower()
+                # If the model was deprecated/not found, auto-discover an active model and retry
+                if ("404" in err or "model_not_found" in err or "does not exist" in err) and attempt == 0:
+                    model = await self._get_model(force_refresh=True)
+                    await self._set_saved_model(model)
+                    continue
                 if ("429" in err or "rate_limit" in err) and attempt < len(delays):
                     await asyncio.sleep(delays[attempt])
                     continue
@@ -195,10 +261,12 @@ class AITickets(commands.Cog):
         status = "ON" if enabled else "OFF"
         pkg_ok = OpenAI is not None
         key_status = "Configured" if self.api_key else "Missing `GROQ_API_KEY`"
+        current_model = await self._get_model() if self.client else "N/A"
         await ctx.send(
-            f"**AI Auto-Responder (Groq):** `{status}` | Model: `{self.model}` | "
+            f"**AI Auto-Responder (Groq):** `{status}` | Model: `{current_model}` | "
             f"`openai` pkg: `{'OK' if pkg_ok else 'Missing'}` | Key: `{key_status}`\n"
-            f"Use `{ctx.prefix}aiticket toggle`, `{ctx.prefix}aiticket on`, or `{ctx.prefix}aiticket off`."
+            f"Commands: `{ctx.prefix}aiticket toggle`, `{ctx.prefix}aiticket on`, "
+            f"`{ctx.prefix}aiticket off`, `{ctx.prefix}aiticket model <name>`"
         )
 
     @aiticket.command(name="toggle")
@@ -219,6 +287,26 @@ class AITickets(commands.Cog):
     async def aiticket_off(self, ctx):
         await self._set_enabled(False)
         await ctx.send("AI Auto-Responder is now **OFF**.")
+
+    @aiticket.command(name="model")
+    @commands.has_permissions(manage_messages=True)
+    async def aiticket_model(self, ctx, model_name: str = None):
+        """Set a specific Groq model or pass 'auto' to auto-detect."""
+        if not model_name:
+            current = await self._get_model() if self.client else "N/A"
+            await ctx.send(f"Current Groq model: `{current}`")
+            return
+        if model_name.lower() == "auto":
+            await self.coll.update_one(
+                {"_id": "settings"},
+                {"$unset": {"model": ""}},
+                upsert=True,
+            )
+            discovered = await self._get_model(force_refresh=True)
+            await ctx.send(f"Groq model reset to auto-detect (`{discovered}`).")
+            return
+        await self._set_saved_model(model_name)
+        await ctx.send(f"Groq model updated to `{model_name}`.")
 
     @commands.Cog.listener()
     async def on_thread_ready(self, thread, creator, category, initial_message):
