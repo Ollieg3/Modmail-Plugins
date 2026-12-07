@@ -11,6 +11,8 @@ from discord.ext import commands
 
 
 DEFAULT_ACCENT = "#FB5204"
+DEFAULT_SITE_NAME = "Logviewer"
+DEFAULT_BADGE = "LOGS"
 HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 BASE_CSS = """
@@ -428,9 +430,13 @@ class CustomLogviewer(commands.Cog):
 
         self.client_id = os.getenv("OAUTH2_CLIENT_ID", "")
         self.client_secret = os.getenv("OAUTH2_CLIENT_SECRET", "")
-        self.base_url = os.getenv(
-            "LOG_URL", "https://gokartingxtreme.apps.bot-hosting.cloud"
-        ).rstrip("/")
+        self.base_url = os.getenv("LOG_URL", "http://localhost:8080").rstrip("/")
+        self.default_site_name = (
+            os.getenv("LOGVIEWER_SITE_NAME", DEFAULT_SITE_NAME).strip() or DEFAULT_SITE_NAME
+        )
+        self.default_badge = (
+            os.getenv("LOGVIEWER_BADGE", DEFAULT_BADGE).strip()[:8] or DEFAULT_BADGE
+        )
         self.port = int(os.getenv("SERVER_PORT", "8080"))
         self.secret = os.getenv("LOGVIEWER_SESSION_SECRET") or secrets.token_urlsafe(32)
 
@@ -481,6 +487,8 @@ class CustomLogviewer(commands.Cog):
             "category_locks": {},
             "accent_color": DEFAULT_ACCENT,
             "logo_url": None,
+            "site_name": self.default_site_name,
+            "badge_text": self.default_badge,
         }
 
     def get_target_guilds(self):
@@ -629,17 +637,25 @@ class CustomLogviewer(commands.Cog):
         accent_hover = darken_hex(accent)
         accent_soft = hex_to_rgba(accent, 0.14)
 
+        site_name = (
+            str(cfg.get("site_name") or self.default_site_name).strip() or self.default_site_name
+        )
+        badge_text = (
+            str(cfg.get("badge_text") or self.default_badge).strip()[:8] or self.default_badge
+        )
+
         logo_url = str(cfg.get("logo_url") or "").strip()
         if logo_url.startswith(("https://", "http://")):
             brand_icon = f'<img class="brand-logo" src="{html.escape(logo_url)}" alt="Logo">'
         else:
-            brand_icon = '<span class="brand-badge">GKX</span>'
+            brand_icon = f'<span class="brand-badge">{html.escape(badge_text)}</span>'
 
         theme_override = (
             f":root {{ --accent: {accent}; --accent-hover: {accent_hover}; --accent-soft: {accent_soft}; }}"
         )
 
         esc_title = html.escape(title)
+        esc_site = html.escape(site_name)
         if user:
             username = html.escape(user.get("global_name") or user.get("username") or "Staff")
             nav_right = (
@@ -654,10 +670,10 @@ class CustomLogviewer(commands.Cog):
             "<!DOCTYPE html>",
             '<html lang="en"><head><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
-            f"<title>{esc_title} — GKX Modmail</title>",
+            f"<title>{esc_title} — {esc_site}</title>",
             f"<style>{BASE_CSS}\n{theme_override}</style></head><body>",
             '<header class="topbar"><div class="topbar-inner">',
-            f'<a class="brand" href="/">{brand_icon}<span>Modmail Logviewer</span></a>',
+            f'<a class="brand" href="/">{brand_icon}<span>{esc_site}</span></a>',
             nav_right,
             '</div></header><main class="container"><div class="card">',
             body_html,
@@ -668,9 +684,14 @@ class CustomLogviewer(commands.Cog):
     async def handle_index(self, request):
         user = self.get_session_user(request)
         if not user:
+            cfg = await self.get_config()
+            site_name = html.escape(
+                str(cfg.get("site_name") or self.default_site_name).strip()
+                or self.default_site_name
+            )
             body = (
                 '<div class="hero">'
-                '<div class="cat-tag" style="display:inline-block;margin-bottom:12px;">GKX Staff Portal</div>'
+                f'<div class="cat-tag" style="display:inline-block;margin-bottom:12px;">{site_name}</div>'
                 "<h1>Modmail Ticket Logs</h1>"
                 "<p>Sign in with your Discord account to browse ticket transcripts and view logs for categories you have access to.</p>"
                 '<a class="btn" href="/login">Login with Discord</a>'
@@ -974,7 +995,7 @@ class CustomLogviewer(commands.Cog):
         """Manage viewer access, category locks, and theme settings."""
         await ctx.send(
             "Subcommands: `status`, `allowuser`, `allowrole`, `lockrole`, `lockuser`, `unlock`, "
-            "`setlogo`, `resetlogo`, `setcolor`, `resetcolor`"
+            "`setname`, `resetname`, `setbadge`, `resetbadge`, `setlogo`, `resetlogo`, `setcolor`, `resetcolor`"
         )
 
     @loglock.command(name="status", aliases=["list"])
@@ -987,7 +1008,9 @@ class CustomLogviewer(commands.Cog):
         exec_roles = cfg.get("exec_roles", [])
         locks = cfg.get("category_locks", {})
         color = cfg.get("accent_color") or DEFAULT_ACCENT
-        logo = cfg.get("logo_url") or "Default GKX badge"
+        logo = cfg.get("logo_url") or "Default badge"
+        site_name = cfg.get("site_name") or self.default_site_name
+        badge_text = cfg.get("badge_text") or self.default_badge
 
         users_str = ", ".join(self.format_user_name(u) for u in users) if users else "*None*"
         roles_str = ", ".join(self.format_role_name(r) for r in roles) if roles else "*None*"
@@ -1022,6 +1045,7 @@ class CustomLogviewer(commands.Cog):
             f"{exec_line}"
             f"**General Allowed Roles:** {roles_str}\n"
             f"**General Allowed Users:** {users_str}\n"
+            f"**Site Name:** `{site_name}` | **Badge:** `{badge_text}`\n"
             f"**Accent Color:** `{color}` | **Logo:** `{logo}`\n\n"
             f"**Category Locks:**\n{locks_block}"
         )
@@ -1082,6 +1106,52 @@ class CustomLogviewer(commands.Cog):
         )
         await ctx.send(f"Removed category lock for `{category_key}`.")
 
+    @loglock.command(name="setname")
+    @commands.is_owner()
+    async def setname(self, ctx, *, site_name: str):
+        clean_name = site_name.strip()[:60]
+        if not clean_name:
+            await ctx.send("Please provide a non-empty site name.")
+            return
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$set": {"site_name": clean_name}},
+            upsert=True,
+        )
+        await ctx.send(f"Updated portal name to `{clean_name}`.")
+
+    @loglock.command(name="resetname")
+    @commands.is_owner()
+    async def resetname(self, ctx):
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$unset": {"site_name": ""}},
+        )
+        await ctx.send(f"Reset portal name back to `{self.default_site_name}`.")
+
+    @loglock.command(name="setbadge")
+    @commands.is_owner()
+    async def setbadge(self, ctx, badge: str):
+        clean_badge = badge.strip()[:8]
+        if not clean_badge:
+            await ctx.send("Please provide a short badge label (up to 8 characters).")
+            return
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$set": {"badge_text": clean_badge}},
+            upsert=True,
+        )
+        await ctx.send(f"Updated badge text to `{clean_badge}`.")
+
+    @loglock.command(name="resetbadge")
+    @commands.is_owner()
+    async def resetbadge(self, ctx):
+        await self.config_coll.update_one(
+            {"_id": "settings"},
+            {"$unset": {"badge_text": ""}},
+        )
+        await ctx.send(f"Reset badge text back to `{self.default_badge}`.")
+
     @loglock.command(name="setlogo")
     @commands.is_owner()
     async def setlogo(self, ctx, url: str):
@@ -1103,7 +1173,7 @@ class CustomLogviewer(commands.Cog):
             {"_id": "settings"},
             {"$unset": {"logo_url": ""}},
         )
-        await ctx.send("Reset header logo back to the default `GKX` badge.")
+        await ctx.send("Reset header logo back to the default badge.")
 
     @loglock.command(name="setcolor")
     @commands.is_owner()
