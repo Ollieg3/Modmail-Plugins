@@ -63,7 +63,7 @@ def _make_embed(title: str, description: str, color: int = EMBED_COLOR) -> disco
 
 
 class AISupport(commands.Cog):
-    """Formal-yet-friendly Modmail AI support cog using Modmail's reply & alias command flow."""
+    """Formal-yet-friendly Modmail AI support cog using Groq, direct DM embeds, and alias routing."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -207,6 +207,12 @@ class AISupport(commands.Cog):
                     continue
                 txt = (msg.content or "").strip()
                 if not txt:
+                    for emb in getattr(msg, "embeds", []) or []:
+                        desc = (getattr(emb, "description", None) or "").strip()
+                        if desc:
+                            txt = desc
+                            break
+                if not txt:
                     continue
                 if txt.startswith("Passing this over to staff") or txt.startswith("Handing over to staff"):
                     continue
@@ -272,6 +278,73 @@ class AISupport(commands.Cog):
                 pass
         return None
 
+    async def _resolve_recipient_user(self, channel, thread, fallback_message=None):
+        recipient = getattr(thread, "recipient", None)
+        if recipient and hasattr(recipient, "send"):
+            return recipient
+
+        recipient_id = getattr(thread, "id", None)
+        if not recipient_id and channel:
+            try:
+                async for msg in channel.history(limit=10):
+                    for emb in getattr(msg, "embeds", []) or []:
+                        text_blobs = [
+                            getattr(emb, "description", "") or "",
+                            getattr(getattr(emb, "footer", None), "text", "") or "",
+                        ]
+                        for f in getattr(emb, "fields", []) or []:
+                            text_blobs.append(getattr(f, "value", "") or "")
+                        joined = " ".join(text_blobs)
+                        m = re.search(r"\b(\d{17,20})\b", joined)
+                        if m:
+                            recipient_id = int(m.group(1))
+                            break
+                    if recipient_id:
+                        break
+            except Exception:
+                pass
+
+        if recipient_id:
+            user = self.bot.get_user(int(recipient_id))
+            if user:
+                return user
+            try:
+                return await self.bot.fetch_user(int(recipient_id))
+            except Exception:
+                pass
+
+        if fallback_message and getattr(fallback_message, "author", None) and not fallback_message.author.bot:
+            return fallback_message.author
+        return None
+
+    async def _send_ticket_reply(self, channel, thread, text: str, fallback_message=None):
+        """Sends the AI reply embed directly to the user's DM and mirrors it in the ticket channel."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return False
+
+        user_embed = _make_embed("Support", clean_text)
+        recipient = await self._resolve_recipient_user(channel, thread, fallback_message=fallback_message)
+
+        if recipient and hasattr(recipient, "send"):
+            await recipient.send(embed=user_embed)
+            if channel:
+                try:
+                    staff_embed = _make_embed("AI Reply", clean_text)
+                    staff_embed.set_footer(text=f"Sent to {recipient}")
+                    await channel.send(embed=staff_embed)
+                except Exception:
+                    pass
+            return True
+
+        if thread and hasattr(thread, "reply"):
+            await thread.reply(embed=user_embed)
+            return True
+        if channel:
+            await channel.send(embed=user_embed)
+            return True
+        return False
+
     async def _build_command_context(self, channel, base_message, content: str, actor=None):
         """Builds a command Context in a ticket channel mirroring StickyPanel's invocation style."""
         if not channel:
@@ -319,35 +392,6 @@ class AISupport(commands.Cog):
 
         await self.bot.process_commands(cloned_msg)
         return True
-
-    async def _send_ticket_reply(self, channel, thread, text: str, fallback_message=None):
-        """Sends a reply through Modmail's -reply command so the user receives it in DMs."""
-        clean_text = (text or "").strip()
-        if not clean_text:
-            return False
-
-        reply_cmd = self.bot.get_command("reply")
-        if reply_cmd and channel:
-            try:
-                invoked = await self._invoke_command_text(
-                    channel,
-                    fallback_message,
-                    f"-reply {clean_text}",
-                    actor=getattr(fallback_message, "author", None) or self.bot.user,
-                )
-                if invoked:
-                    return True
-            except Exception as e:
-                print(f"[AISupport] -reply invoke failed, falling back to embed: {e}")
-
-        embed = _make_embed("Support", clean_text)
-        if thread and hasattr(thread, "reply"):
-            await thread.reply(embed=embed)
-            return True
-        if channel:
-            await channel.send(embed=embed)
-            return True
-        return False
 
     async def _run_staff_alias(self, channel, alias_name: str, fallback_message=None) -> bool:
         """Runs a staff routing/action alias (without leading '-') in the ticket channel."""
