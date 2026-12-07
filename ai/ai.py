@@ -2,6 +2,7 @@ import os
 import sys
 import asyncio
 from types import SimpleNamespace
+import discord
 from discord.ext import commands
 
 _LOCAL_SITE = "/home/container/.local/lib/python3.14/site-packages"
@@ -31,12 +32,18 @@ PREFERRED_MODEL_HINTS = (
 )
 
 
-def _make_reply_message(content: str):
-    """Modmail's thread.reply() expects a message-like object with content/attachments/stickers."""
+def _make_reply_message(bot, channel, content: str):
+    """Build a message-compatible object with every attribute Modmail's thread.reply() reads."""
     return SimpleNamespace(
+        id=0,
         content=content,
+        author=bot.user,
+        channel=channel,
+        guild=getattr(channel, "guild", None),
         attachments=[],
         stickers=[],
+        embeds=[],
+        reference=None,
     )
 
 
@@ -228,11 +235,24 @@ class AITickets(commands.Cog):
             await thread.channel.send(f"⚠️ Groq auto-reply failed: `{exc}`")
             return
 
-        if reply_text:
-            fake_msg = _make_reply_message(reply_text[:1900])
-            await thread.reply(
-                fake_msg,
-                anonymous=self.anonymous_reply,
+        if not reply_text:
+            return
+
+        trimmed = reply_text[:1900]
+        fake_msg = _make_reply_message(self.bot, thread.channel, trimmed)
+        try:
+            await thread.reply(fake_msg, anonymous=self.anonymous_reply)
+        except Exception:
+            # Fallback if thread.reply() requires a real discord.Message
+            await thread.recipient.send(
+                embed=discord.Embed(description=trimmed, color=self.bot.mod_color)
+            )
+            await thread.channel.send(
+                embed=discord.Embed(
+                    title="AI Auto-Reply (Sent to User)",
+                    description=trimmed,
+                    color=discord.Color.green(),
+                )
             )
 
     @commands.group(name="aiticket", aliases=["ai"], invoke_without_command=True)
