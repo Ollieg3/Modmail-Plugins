@@ -137,7 +137,7 @@ YOU MUST RESPOND WITH VALID JSON ONLY in this exact format:
 RULES FOR "route":
 - Check if the user's message matches one of these configured workflow routes:
 {route_lines}
-- If it matches, set "route" to that exact route key and set "needs_staff" to true.
+- If it matches, set "route" to that exact route key and "needs_staff" to true.
 - Otherwise set "route" to "none".
 
 RULES FOR "reply" AND "needs_staff":
@@ -149,7 +149,8 @@ RULES FOR "reply" AND "needs_staff":
 6. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
 7. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
 8. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
-9. Keep "reply" clear and concise.
+9. Never include raw user IDs, role IDs, or internal formatting tags (such as "username:" or "ID:") in replies to users; refer to people naturally by name or @username.
+10. Keep "reply" clear and concise.
 {greeting_note}
 
 SERVER & RULES INFO:
@@ -359,15 +360,15 @@ class AITickets(commands.Cog):
                 role_members = [m for m in guild.members if any(r.id == rid for r in getattr(m, "roles", []))]
             members = [m for m in role_members if not getattr(m, "bot", False)]
 
-            role_name = getattr(role, "name", f"Role {rid}")
+            role_name = getattr(role, "name", label)
             if not members:
-                lines.append(f"- {label} ({role_name}, ID {rid}): None currently")
+                lines.append(f"- {label} ({role_name}): None currently")
             else:
                 names = ", ".join(
-                    f"{m.display_name} (username: {m.name}, id: {m.id})"
+                    f"{m.display_name} (@{m.name})" if m.display_name.lower() != m.name.lower() else m.display_name
                     for m in members
                 )
-                lines.append(f"- {label} ({role_name}, ID {rid}): {names}")
+                lines.append(f"- {label} ({role_name}): {names}")
         return lines
 
     def _get_recipient_context(self, thread) -> str:
@@ -375,13 +376,14 @@ class AITickets(commands.Cog):
         guild = getattr(getattr(thread, "channel", None), "guild", None)
         if not recipient:
             return "Unknown user"
-        base = f"{recipient} (ID: {getattr(recipient, 'id', 'unknown')})"
+        base = f"{recipient}"
         if guild:
             member = guild.get_member(recipient.id)
             if member:
                 roles = [r.name for r in member.roles if r.name != "@everyone"]
                 role_str = ", ".join(roles) if roles else "None"
-                return f"{member.display_name} (@{member.name}) | Server Roles: {role_str}"
+                label = f"{member.display_name} (@{member.name})" if member.display_name.lower() != member.name.lower() else member.display_name
+                return f"{label} | Server Roles: {role_str}"
         return base
 
     # -------------------- MODEL DISCOVERY & GROQ CALLS --------------------
@@ -773,9 +775,6 @@ class AITickets(commands.Cog):
                     moved_cat_name = await self._move_thread_to_category(thread, cat_id)
                 except Exception as exc:
                     await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
-
-            if should_handoff:
-                self._mod_active_channels.add(chan_id)
 
             role_id = route_cfg.get("role_id")
             if role_id:
