@@ -30,7 +30,7 @@ PREFERRED_MODEL_HINTS = (
 
 
 TEACH_PARSER_PROMPT = """You are a configuration parser for a Discord Modmail support plugin.
-A staff member gave a `-aiticket teach` instruction in natural language.
+A staff member gave an `-aiticket teach` instruction in natural language.
 Extract ALL configuration actions implied by their message and return VALID JSON ONLY in this exact structure:
 
 {
@@ -39,6 +39,12 @@ Extract ALL configuration actions implied by their message and return VALID JSON
     "snippet": null,
     "rule": null
   },
+  "role_lists": [
+    {
+      "label": "short_label_like_executives_or_staff",
+      "role_id": "digits_only"
+    }
+  ],
   "routes": [
     {
       "name": "short_snake_case_key",
@@ -57,10 +63,13 @@ Extract ALL configuration actions implied by their message and return VALID JSON
 Guidelines:
 - Be flexible with phrasing. Staff may write casually, use slang, typos, or combine multiple ideas in one message.
 - If they mention greeting/welcoming new tickets or a greeting alias/snippet (like `-greeting` or `greeting`), set `greeting.set = true`, extract `snippet` (without leading `-` or prefix) if named, and put any extra greeting behavior (like when to greet or how to follow up) in `greeting.rule`.
-- If they describe what to do when a user wants a specific thing (appeals, reports, roles, events, bugs, partnerships, etc.) involving one or MORE aliases/snippets, a category, or a role ping, add an entry to `routes`.
-- Put ALL mentioned aliases or snippets in `snippets` in the exact order they should run (without leading `-` or prefix, e.g. `["exec", "appeal"]`). Use `[]` if none were mentioned.
+- If they mention checking a Discord role ID to know who holds a title/group (such as executives, staff, hosts, mods), add an entry to `role_lists` with `label` and `role_id` digits.
+- MULTI-STEP WORKFLOWS: If an instruction has a first step where the bot asks a question/clarifies BEFORE running aliases or handing off, and then different branches/aliases depending on the user's answer:
+  1) Put a `facts` rule telling the bot to ask the first question and keep handling the ticket (`needs_staff: false`) BEFORE triggering the branch routes.
+  2) Create a SEPARATE entry in `routes` for EACH branch/outcome with its own `snippets` (without leading `-`), `category`, `role_id`, `handoff`, and a clear `description` of when that specific branch applies. Never put mutually exclusive branch aliases into the same route.
+- For normal single-step routes, put ALL mentioned aliases or snippets in `snippets` in execution order (without leading `-` or prefix). Use `[]` if none were mentioned.
 - Set `handoff = false` only if they explicitly say the bot should keep handling/answering afterward; otherwise `true`.
-- Put any factual info, server/game rules, FAQs, links, or tone/personality instructions into `facts`. A single message can populate multiple fields (e.g. both a `route` and a `fact`).
+- Put any factual info, server/game rules, FAQs, links, multi-step triage rules, or tone/personality instructions into `facts`.
 - Never invent IDs or names that weren't mentioned or strongly implied; use `null` or `[]` when not applicable.
 """
 
@@ -77,6 +86,7 @@ def build_system_prompt(
     server_info: str,
     learned_items: list[str],
     routes: dict,
+    role_rosters: list[str] | None = None,
     greeting_sent: bool = False,
     greeting_rule: str = "",
 ) -> str:
@@ -85,6 +95,11 @@ def build_system_prompt(
         "\n".join(f"- {item}" for item in learned_items[-50:])
         if learned_items
         else "None yet."
+    )
+    roster_section = (
+        "\n".join(role_rosters)
+        if role_rosters
+        else "None configured."
     )
     route_lines = (
         "\n".join(
@@ -127,15 +142,19 @@ RULES FOR "route":
 
 RULES FOR "reply" AND "needs_staff":
 1. Write naturally like a real, helpful human support team member—warm, relaxed, and conversational, never robotic. Follow any tone/style/formatting instructions in Learned Knowledge.
-2. Rely ONLY on the Server Info, Learned Knowledge, and current ticket conversation for facts.
+2. Rely ONLY on the Server Info, Live Role Rosters, Learned Knowledge, and current ticket conversation for facts.
 3. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
 4. When mentioning a channel by ID, output ONLY `<#channel_id>` (never `#name (<#channel_id>)`).
-5. If the question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
-6. Keep "reply" clear and concise.
+5. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
+6. If the question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
+7. Keep "reply" clear and concise.
 {greeting_note}
 
 SERVER & RULES INFO:
 {base_section}
+
+LIVE ROLE ROSTERS:
+{roster_section}
 
 LEARNED KNOWLEDGE & STYLE NOTES:
 {learned_section}
@@ -272,6 +291,17 @@ class AITickets(commands.Cog):
             upsert=True,
         )
 
+    async def _get_role_lists(self) -> dict:
+        doc = await self.coll.find_one({"_id": "role_lists"})
+        return dict(doc.get("items", {})) if doc else {}
+
+    async def _save_role_lists(self, role_lists: dict) -> None:
+        await self.coll.update_one(
+            {"_id": "role_lists"},
+            {"$set": {"items": role_lists}},
+            upsert=True,
+        )
+
     async def _get_learned_items(self) -> list[str]:
         doc = await self.coll.find_one({"_id": "knowledge"})
         return list(doc.get("items", [])) if doc else []
@@ -300,6 +330,38 @@ class AITickets(commands.Cog):
             upsert=True,
         )
         return removed
+
+    # -------------------- LIVE ROLE ROSTER RESOLVER --------------------
+
+    async def _resolve_role_rosters(self, guild: discord.Guild | None) -> list[str]:
+        if not guild:
+            return []
+        role_lists = await self._get_role_lists()
+        if not role_lists:
+            return []
+
+        if not guild.chunked:
+            try:
+                await guild.chunk(cache=True)
+            except Exception:
+                pass
+
+        lines = []
+        for label, role_id in role_lists.items():
+            role = guild.get_role(int(role_id))
+            if not role:
+                lines.append(f"- {label}: (Role ID {role_id} not found)")
+                continue
+            members = [m for m in role.members if not m.bot]
+            if not members:
+                lines.append(f"- {label} ({role.name}): None currently")
+            else:
+                names = ", ".join(
+                    f"{m.display_name} (@{m.name})" if m.display_name != m.name else f"@{m.name}"
+                    for m in members
+                )
+                lines.append(f"- {label} ({role.name}): {names}")
+        return lines
 
     # -------------------- MODEL DISCOVERY & GROQ CALLS --------------------
 
@@ -589,7 +651,6 @@ class AITickets(commands.Cog):
         return {"route": "none", "needs_staff": False, "reply": raw_text.strip()}
 
     async def _send_dm_and_log(self, thread, text: str, log_title: str, color: discord.Color, footer: str = None, ping: str = None) -> None:
-        # Move any <@&role_id> out of DM text so users never see "@unknown-role"
         role_mentions = re.findall(r"<@&\d+>", text)
         clean_dm_text = re.sub(r"\n?\s*<@&\d+>\s*\n?", "\n", text)
         trimmed = self._clean_reply_text(clean_dm_text)[:1900]
@@ -624,7 +685,6 @@ class AITickets(commands.Cog):
                 await thread.channel.send(content=combined_ping)
             return
 
-        # Fallback if thread.reply is unavailable
         now = datetime.now(timezone.utc)
         mod_color = getattr(self.bot, "mod_color", discord.Color.blurple())
         user_embed = discord.Embed(description=trimmed, color=mod_color, timestamp=now)
@@ -676,9 +736,12 @@ class AITickets(commands.Cog):
                         used_actions.append(f"Cmd: `{action_name}`")
 
             if dm_replies:
-                reply_messages = dm_replies
+                if reply_text:
+                    reply_messages = dm_replies + [reply_text]
+                else:
+                    reply_messages = dm_replies
             elif action_names and used_actions:
-                reply_messages = []
+                reply_messages = [reply_text] if reply_text else []
 
             cat_id = route_cfg.get("category_id")
             if cat_id:
@@ -766,6 +829,7 @@ class AITickets(commands.Cog):
         server_info = await self._get_server_info()
         learned_items = await self._get_learned_items()
         routes = await self._get_routes()
+        role_rosters = await self._resolve_role_rosters(getattr(thread.channel, "guild", None))
         greeting_rule = await self._get_greeting_rule()
         was_greeted = chan_id in self._greeted_channels
         self._greeted_channels.discard(chan_id)
@@ -774,6 +838,7 @@ class AITickets(commands.Cog):
             server_info,
             learned_items,
             routes,
+            role_rosters=role_rosters,
             greeting_sent=was_greeted,
             greeting_rule=greeting_rule,
         )
@@ -800,6 +865,7 @@ class AITickets(commands.Cog):
         autolearn = await self._is_autolearn_enabled()
         learned = await self._get_learned_items()
         routes = await self._get_routes()
+        role_lists = await self._get_role_lists()
         info = await self._get_server_info()
         greeting = await self._get_greeting_snippet()
         current_model = await self._get_model() if self.client else "N/A"
@@ -810,10 +876,11 @@ class AITickets(commands.Cog):
             f"**Model:** `{current_model}`\n"
             f"**Greeting Alias/Snippet:** `{greeting if greeting else 'None'}` | "
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
-            f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}`\n\n"
+            f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}` | **Role Rosters:** `{len(role_lists)}`\n\n"
             f"**Setup & Training Commands:**\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
-            f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, or routes\n"
+            f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, roles, or multi-step routes\n"
+            f"• `{p}aiticket roles` — View or remove live Discord role rosters\n"
             f"• `{p}aiticket greeting <alias_or_snippet|none>` — Set or clear the welcome greeting alias/snippet\n"
             f"• `{p}aiticket info <text>` — Set server/game overview & rules\n"
             f"• `{p}aiticket learn` — Extract & save the Q&A from this ticket\n"
@@ -823,7 +890,7 @@ class AITickets(commands.Cog):
 
     @aiticket.command(name="teach")
     async def aiticket_teach(self, ctx, *, instruction: str):
-        """Teach facts, rules, tone, greetings, or workflow routes in flexible natural language."""
+        """Teach facts, rules, tone, greetings, role rosters, or multi-step workflow routes."""
         if not self.client:
             count = await self._add_learned_item(instruction)
             await ctx.send(f"✅ Saved to memory (total learned items: **{count}**):\n> {instruction}")
@@ -858,6 +925,21 @@ class AITickets(commands.Cog):
 
             if updates:
                 await self._update_settings(updates)
+
+        raw_role_lists = parsed.get("role_lists")
+        if isinstance(raw_role_lists, list) and raw_role_lists:
+            role_lists = await self._get_role_lists()
+            for rl in raw_role_lists:
+                if not isinstance(rl, dict):
+                    continue
+                label = str(rl.get("label") or "").strip()
+                digits = "".join(ch for ch in str(rl.get("role_id") or "") if ch.isdigit())
+                if label and digits:
+                    role_lists[label] = int(digits)
+                    role_obj = ctx.guild.get_role(int(digits)) if ctx.guild else None
+                    role_label = f"`{role_obj.name}`" if role_obj else f"`{digits}`"
+                    summaries.append(f"• **Live Role Roster `{label}`:** linked to {role_label}")
+            await self._save_role_lists(role_lists)
 
         raw_routes = parsed.get("routes")
         if isinstance(raw_routes, list) and raw_routes:
@@ -922,6 +1004,36 @@ class AITickets(commands.Cog):
             summaries.append(f"• **Memory (#{count}):** {fact}")
 
         await ctx.send("✅ **Updated Knowledge & Behavior:**\n" + "\n".join(summaries)[:1900])
+
+    @aiticket.command(name="roles", aliases=["role", "roster"])
+    async def aiticket_roles(self, ctx, action_or_label: str = None, role_id: str = None):
+        """View or remove live Discord role rosters (e.g. -ai roles remove executives)."""
+        role_lists = await self._get_role_lists()
+        if not action_or_label:
+            if not role_lists:
+                await ctx.send(
+                    f"No live role rosters set. Teach one with `{ctx.prefix}aiticket teach when someone asks who <group> are, check role <role_id>`."
+                )
+                return
+            lines = []
+            for lbl, rid in role_lists.items():
+                role_obj = ctx.guild.get_role(int(rid)) if ctx.guild else None
+                if role_obj:
+                    members = [m.display_name for m in role_obj.members if not m.bot]
+                    lines.append(f"• **{lbl}** (`{role_obj.name}`): {', '.join(members) if members else 'None currently'}")
+                else:
+                    lines.append(f"• **{lbl}**: Role ID `{rid}` (not found)")
+            await ctx.send("**Live Role Rosters:**\n" + "\n".join(lines)[:1900])
+            return
+
+        target = role_id if action_or_label.lower() in ("remove", "delete", "del") and role_id else action_or_label
+        clean = target.strip()
+        if clean in role_lists:
+            del role_lists[clean]
+            await self._save_role_lists(role_lists)
+            await ctx.send(f"🗑️ Removed live role roster **`{clean}`**.")
+        else:
+            await ctx.send(f"Role roster `{clean}` not found.")
 
     @aiticket.command(name="greeting")
     async def aiticket_greeting(self, ctx, name: str = None):
@@ -1135,7 +1247,6 @@ class AITickets(commands.Cog):
     @commands.Cog.listener()
     async def on_thread_reply(self, thread, from_mod, message, anonymous, plain):
         if from_mod:
-            # Ignore replies sent by the bot itself so multi-step AI flows stay active
             author_id = getattr(getattr(message, "author", None), "id", None)
             if author_id != getattr(self.bot.user, "id", None):
                 self._mod_active_channels.add(thread.channel.id)
