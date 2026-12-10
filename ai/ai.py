@@ -63,7 +63,7 @@ Extract ALL configuration actions implied by their message and return VALID JSON
 Guidelines:
 - Be flexible with phrasing. Staff may write casually, use slang, typos, or combine multiple ideas in one message.
 - If they mention greeting/welcoming new tickets or a greeting alias/snippet (like `-greeting` or `greeting`), set `greeting.set = true`, extract `snippet` (without leading `-` or prefix) if named, and put any extra greeting behavior (like when to greet or how to follow up) in `greeting.rule`.
-- If they mention checking a Discord role ID to know who holds a title/group (such as executives, staff, hosts, mods), add an entry to `role_lists` with `label` and `role_id` digits.
+- If they tell the bot to check a Discord role ID to know who holds a role/title/group (such as executives, staff, hosts, mods) and do NOT ask for an alias/snippet or category move, put it in `role_lists` with `label` and `role_id` digits, and leave `routes` empty `[]`.
 - MULTI-STEP WORKFLOWS: If an instruction has a first step where the bot asks a question/clarifies BEFORE running aliases or handing off, and then different branches/aliases depending on the user's answer:
   1) Put a `facts` rule telling the bot to ask the first question and keep handling the ticket (`needs_staff: false`) BEFORE triggering the branch routes.
   2) Create a SEPARATE entry in `routes` for EACH branch/outcome with its own `snippets` (without leading `-`), `category`, `role_id`, `handoff`, and a clear `description` of when that specific branch applies. Never put mutually exclusive branch aliases into the same route.
@@ -137,18 +137,19 @@ YOU MUST RESPOND WITH VALID JSON ONLY in this exact format:
 RULES FOR "route":
 - Check if the user's message matches one of these configured workflow routes:
 {route_lines}
-- If it matches, set "route" to that exact route key and "needs_staff" to true.
+- If it matches, set "route" to that exact route key and set "needs_staff" to true.
 - Otherwise set "route" to "none".
 
 RULES FOR "reply" AND "needs_staff":
 1. Write naturally like a real, helpful human support team member—warm, relaxed, and conversational, never robotic. Follow any tone/style/formatting instructions in Learned Knowledge.
-2. Rely ONLY on the Server Info, Live Role Rosters, Learned Knowledge, and current ticket conversation for facts. If a user asks who a specific person or username is, check Live Role Rosters and Learned Knowledge first—if they are listed there, state their role or position directly with "needs_staff": false.
+2. Rely ONLY on the Server Info, Live Role Rosters, Learned Knowledge, and current ticket conversation for facts.
 3. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
 4. When mentioning a channel by ID, output ONLY `<#channel_id>` (never `#name (<#channel_id>)`).
-5. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
-6. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
-7. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
-8. Keep "reply" clear and concise.
+5. LIVE ROLE ROSTERS & MEMBER CHECKS: When a user asks who holds a role/title, who else is in a role, or whether a specific person/username is in a role, check LIVE ROLE ROSTERS directly. List the matching members or state clearly whether that person is or isn't in the roster with "route": "none" and "needs_staff": false. Do NOT say you will check later or escalate to staff for roster lookups when the roster is already listed above.
+6. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
+7. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
+8. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
+9. Keep "reply" clear and concise.
 {greeting_note}
 
 SERVER & RULES INFO:
@@ -351,19 +352,22 @@ class AITickets(commands.Cog):
 
         lines = []
         for label, role_id in role_lists.items():
-            role = guild.get_role(int(role_id))
-            if not role:
-                lines.append(f"- {label}: (Role ID {role_id} not found)")
-                continue
-            members = [m for m in role.members if not m.bot]
+            rid = int(role_id)
+            role = guild.get_role(rid)
+            role_members = list(getattr(role, "members", None) or [])
+            if not role_members and getattr(guild, "members", None):
+                role_members = [m for m in guild.members if any(r.id == rid for r in getattr(m, "roles", []))]
+            members = [m for m in role_members if not getattr(m, "bot", False)]
+
+            role_name = getattr(role, "name", f"Role {rid}")
             if not members:
-                lines.append(f"- {label} ({role.name}): None currently")
+                lines.append(f"- {label} ({role_name}, ID {rid}): None currently")
             else:
                 names = ", ".join(
                     f"{m.display_name} (username: {m.name}, id: {m.id})"
                     for m in members
                 )
-                lines.append(f"- {label} ({role.name}): {names}")
+                lines.append(f"- {label} ({role_name}, ID {rid}): {names}")
         return lines
 
     def _get_recipient_context(self, thread) -> str:
@@ -770,6 +774,9 @@ class AITickets(commands.Cog):
                 except Exception as exc:
                     await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
 
+            if should_handoff:
+                self._mod_active_channels.add(chan_id)
+
             role_id = route_cfg.get("role_id")
             if role_id:
                 ping_text = f"<@&{role_id}>"
@@ -911,10 +918,35 @@ class AITickets(commands.Cog):
             f"• `{p}aiticket routes` / `route remove <name>` — View or delete workflow routes"
         )
 
+    def _extract_direct_role_instruction(self, instruction: str) -> tuple[str, int] | None:
+        role_match = re.search(r"\brole\s+(\d{15,22})\b", instruction, flags=re.IGNORECASE)
+        if not role_match:
+            return None
+        rid = int(role_match.group(1))
+        label = "role_roster"
+        who_match = re.search(r"\bwho\s+(?:the\s+)?([a-z0-9_ -]{2,35}?)\s+(?:are|is)\b", instruction, flags=re.IGNORECASE)
+        if who_match:
+            label = re.sub(r"[^a-z0-9_]+", "_", who_match.group(1).strip().lower()).strip("_") or "role_roster"
+        else:
+            about_match = re.search(r"\babout\s+(?:a\s+specific\s+)?([a-z0-9_ -]{2,30}?)\s*,?\s*check\b", instruction, flags=re.IGNORECASE)
+            if about_match:
+                label = re.sub(r"[^a-z0-9_]+", "_", about_match.group(1).strip().lower()).strip("_") or "role_roster"
+        return label, rid
+
     @aiticket.command(name="teach")
     async def aiticket_teach(self, ctx, *, instruction: str):
         """Teach facts, rules, tone, greetings, role rosters, or multi-step workflow routes."""
+        direct_role = self._extract_direct_role_instruction(instruction)
+        has_action_keyword = bool(re.search(r"\b(alias|snippet|category|move\s+to|-\w+)\b", instruction, flags=re.IGNORECASE))
+
         if not self.client:
+            if direct_role:
+                label, rid = direct_role
+                role_lists = await self._get_role_lists()
+                role_lists[label] = rid
+                await self._save_role_lists(role_lists)
+                await ctx.send(f"✅ Linked live role roster **`{label}`** to role `{rid}`.")
+                return
             count = await self._add_learned_item(instruction)
             await ctx.send(f"✅ Saved to memory (total learned items: **{count}**):\n> {instruction}")
             return
@@ -929,6 +961,17 @@ class AITickets(commands.Cog):
                 parsed = {"facts": [instruction.strip()]}
 
         summaries = []
+        saved_role_roster = False
+
+        if direct_role and not has_action_keyword:
+            label, rid = direct_role
+            role_lists = await self._get_role_lists()
+            role_lists[label] = rid
+            await self._save_role_lists(role_lists)
+            role_obj = ctx.guild.get_role(rid) if ctx.guild else None
+            role_label = f"`{role_obj.name}`" if role_obj else f"`{rid}`"
+            summaries.append(f"• **Live Role Roster `{label}`:** linked to {role_label}")
+            saved_role_roster = True
 
         greeting_cfg = parsed.get("greeting")
         if isinstance(greeting_cfg, dict) and greeting_cfg.get("set"):
@@ -962,10 +1005,11 @@ class AITickets(commands.Cog):
                     role_obj = ctx.guild.get_role(int(digits)) if ctx.guild else None
                     role_label = f"`{role_obj.name}`" if role_obj else f"`{digits}`"
                     summaries.append(f"• **Live Role Roster `{label}`:** linked to {role_label}")
+                    saved_role_roster = True
             await self._save_role_lists(role_lists)
 
         raw_routes = parsed.get("routes")
-        if isinstance(raw_routes, list) and raw_routes:
+        if isinstance(raw_routes, list) and raw_routes and not saved_role_roster:
             routes = await self._get_routes()
             for r in raw_routes:
                 if not isinstance(r, dict):
