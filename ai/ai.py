@@ -142,12 +142,13 @@ RULES FOR "route":
 
 RULES FOR "reply" AND "needs_staff":
 1. Write naturally like a real, helpful human support team member—warm, relaxed, and conversational, never robotic. Follow any tone/style/formatting instructions in Learned Knowledge.
-2. Rely ONLY on the Server Info, Live Role Rosters, Learned Knowledge, and current ticket conversation for facts.
+2. Rely ONLY on the Server Info, Live Role Rosters, Learned Knowledge, and current ticket conversation for facts. If a user asks who a specific person or username is, check Live Role Rosters and Learned Knowledge first—if they are listed there, state their role or position directly with "needs_staff": false.
 3. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
 4. When mentioning a channel by ID, output ONLY `<#channel_id>` (never `#name (<#channel_id>)`).
 5. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
-6. If the question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
-7. Keep "reply" clear and concise.
+6. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
+7. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
+8. Keep "reply" clear and concise.
 {greeting_note}
 
 SERVER & RULES INFO:
@@ -178,10 +179,12 @@ class AITickets(commands.Cog):
         )
 
         self.debounce_seconds = 5.0
+        self.max_ai_turns_per_ticket = 5
         self._pending_tasks = {}
         self._pending_messages = {}
         self._mod_active_channels = set()
         self._greeted_channels = set()
+        self._ai_reply_counts = {}
 
     # -------------------- CORE PERMISSIONS CHECK --------------------
 
@@ -331,7 +334,7 @@ class AITickets(commands.Cog):
         )
         return removed
 
-    # -------------------- LIVE ROLE ROSTER RESOLVER --------------------
+    # -------------------- LIVE ROLE ROSTER & MEMBER CONTEXT --------------------
 
     async def _resolve_role_rosters(self, guild: discord.Guild | None) -> list[str]:
         if not guild:
@@ -357,11 +360,25 @@ class AITickets(commands.Cog):
                 lines.append(f"- {label} ({role.name}): None currently")
             else:
                 names = ", ".join(
-                    f"{m.display_name} (@{m.name})" if m.display_name != m.name else f"@{m.name}"
+                    f"{m.display_name} (username: {m.name}, id: {m.id})"
                     for m in members
                 )
                 lines.append(f"- {label} ({role.name}): {names}")
         return lines
+
+    def _get_recipient_context(self, thread) -> str:
+        recipient = getattr(thread, "recipient", None)
+        guild = getattr(getattr(thread, "channel", None), "guild", None)
+        if not recipient:
+            return "Unknown user"
+        base = f"{recipient} (ID: {getattr(recipient, 'id', 'unknown')})"
+        if guild:
+            member = guild.get_member(recipient.id)
+            if member:
+                roles = [r.name for r in member.roles if r.name != "@everyone"]
+                role_str = ", ".join(roles) if roles else "None"
+                return f"{member.display_name} (@{member.name}) | Server Roles: {role_str}"
+        return base
 
     # -------------------- MODEL DISCOVERY & GROQ CALLS --------------------
 
@@ -629,6 +646,8 @@ class AITickets(commands.Cog):
         chan_id = thread.channel.id
         if chan_id in self._mod_active_channels:
             return
+        if self._ai_reply_counts.get(chan_id, 0) >= self.max_ai_turns_per_ticket:
+            return
 
         self._pending_messages.setdefault(chan_id, []).append(text)
         existing = self._pending_tasks.get(chan_id)
@@ -697,6 +716,7 @@ class AITickets(commands.Cog):
         await thread.channel.send(content=combined_ping, embed=log_embed)
 
     async def _deliver_reply(self, thread, decision: dict, routes: dict) -> None:
+        chan_id = thread.channel.id
         route_key = decision.get("route", "none")
         route_cfg = routes.get(route_key)
         needs_staff = bool(decision.get("needs_staff", False))
@@ -750,12 +770,12 @@ class AITickets(commands.Cog):
                 except Exception as exc:
                     await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
 
-            if should_handoff:
-                self._mod_active_channels.add(thread.channel.id)
-
             role_id = route_cfg.get("role_id")
             if role_id:
                 ping_text = f"<@&{role_id}>"
+
+        if needs_staff:
+            self._mod_active_channels.add(chan_id)
 
         if not ping_text and needs_staff:
             default_ping = await self._get_handoff_ping()
@@ -777,6 +797,8 @@ class AITickets(commands.Cog):
                     timestamp=datetime.now(timezone.utc),
                 ))
             return
+
+        self._ai_reply_counts[chan_id] = self._ai_reply_counts.get(chan_id, 0) + 1
 
         status_bits = []
         if route_cfg:
@@ -816,15 +838,16 @@ class AITickets(commands.Cog):
 
         history_lines = await self._read_channel_transcript(thread.channel, limit=10)
         combined_text = "\n".join(messages)
+        user_context = self._get_recipient_context(thread)
         if history_lines:
             context_block = "\n".join(history_lines[-6:])
             prompt = (
-                f"User: {thread.recipient}\n"
+                f"Ticket Opener: {user_context}\n"
                 f"Recent Ticket History:\n{context_block}\n\n"
                 f"Latest User Message:\n{combined_text}"
             )
         else:
-            prompt = f"User: {thread.recipient}\nUser Message:\n{combined_text}"
+            prompt = f"Ticket Opener: {user_context}\nUser Message:\n{combined_text}"
 
         server_info = await self._get_server_info()
         learned_items = await self._get_learned_items()
@@ -1260,6 +1283,7 @@ class AITickets(commands.Cog):
         had_mod_reply = chan_id in self._mod_active_channels
         self._mod_active_channels.discard(chan_id)
         self._greeted_channels.discard(chan_id)
+        self._ai_reply_counts.pop(chan_id, None)
 
         if not had_mod_reply or not await self._is_autolearn_enabled():
             return
