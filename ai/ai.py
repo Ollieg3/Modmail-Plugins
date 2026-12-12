@@ -730,7 +730,9 @@ class AITickets(commands.Cog):
         reply_messages = [reply_text] if reply_text else []
 
         used_actions = []
+        pending_commands = []
         moved_cat_name = None
+        cat_id = None
         ping_text = None
 
         if route_cfg:
@@ -750,7 +752,7 @@ class AITickets(commands.Cog):
                         if is_reply and parsed:
                             dm_replies.append(parsed)
                         elif not is_reply and parsed:
-                            await self._invoke_modmail_command(thread, parsed)
+                            pending_commands.append(parsed)
                     used_actions.append(f"Alias: `{action_name}`")
                 elif kind == "snippet" and raw_val:
                     dm_replies.append(self._substitute_thread_vars(raw_val, thread))
@@ -758,24 +760,15 @@ class AITickets(commands.Cog):
                 else:
                     cmd_obj = self.bot.get_command(action_name)
                     if cmd_obj is not None:
-                        await self._invoke_modmail_command(thread, f"{self.bot.prefix}{action_name}")
+                        pending_commands.append(f"{self.bot.prefix}{action_name}")
                         used_actions.append(f"Cmd: `{action_name}`")
 
             if dm_replies:
-                if reply_text:
-                    reply_messages = dm_replies + [reply_text]
-                else:
-                    reply_messages = dm_replies
+                reply_messages = ([reply_text] + dm_replies) if reply_text else dm_replies
             elif action_names and used_actions:
                 reply_messages = [reply_text] if reply_text else []
 
             cat_id = route_cfg.get("category_id")
-            if cat_id:
-                try:
-                    moved_cat_name = await self._move_thread_to_category(thread, cat_id)
-                except Exception as exc:
-                    await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
-
             role_id = route_cfg.get("role_id")
             if role_id:
                 ping_text = f"<@&{role_id}>"
@@ -788,45 +781,45 @@ class AITickets(commands.Cog):
             if default_ping:
                 ping_text = default_ping
 
-        if not reply_messages:
-            if ping_text or moved_cat_name or used_actions:
-                status_bits = []
-                if route_cfg:
-                    status_bits.append(f"Route: `{route_key}`")
-                status_bits.extend(used_actions)
-                if moved_cat_name:
-                    status_bits.append(f"Moved to: `{moved_cat_name}`")
-                await thread.channel.send(content=ping_text, embed=discord.Embed(
-                    title="Workflow Route Executed",
-                    description=" • ".join(status_bits),
-                    color=discord.Color.orange(),
-                    timestamp=datetime.now(timezone.utc),
-                ))
-            return
-
-        self._ai_reply_counts[chan_id] = self._ai_reply_counts.get(chan_id, 0) + 1
-
         status_bits = []
         if route_cfg:
             status_bits.append(f"Route: `{route_key}`")
         status_bits.extend(used_actions)
-        if moved_cat_name:
-            status_bits.append(f"Moved to: `{moved_cat_name}`")
 
-        title = (
-            "Support Team Auto-Reply (Staff Handoff)"
-            if (route_cfg and route_cfg.get("handoff", True))
-            else ("Support Team Auto-Reply (Routed)" if route_cfg else ("Support Team Auto-Reply (Needs Staff)" if needs_staff else "Support Team Auto-Reply Sent"))
-        )
-        for idx, msg_text in enumerate(reply_messages):
-            await self._send_dm_and_log(
-                thread=thread,
-                text=msg_text,
-                log_title=title,
-                color=discord.Color.orange() if needs_staff else discord.Color.green(),
-                footer=(" • ".join(status_bits) if status_bits else None) if idx == 0 else None,
-                ping=ping_text if idx == 0 else None,
+        if reply_messages:
+            self._ai_reply_counts[chan_id] = self._ai_reply_counts.get(chan_id, 0) + 1
+            title = (
+                "Support Team Auto-Reply (Staff Handoff)"
+                if (route_cfg and route_cfg.get("handoff", True))
+                else ("Support Team Auto-Reply (Routed)" if route_cfg else ("Support Team Auto-Reply (Needs Staff)" if needs_staff else "Support Team Auto-Reply Sent"))
             )
+            for idx, msg_text in enumerate(reply_messages):
+                await self._send_dm_and_log(
+                    thread=thread,
+                    text=msg_text,
+                    log_title=title,
+                    color=discord.Color.orange() if needs_staff else discord.Color.green(),
+                    footer=(" • ".join(status_bits) if status_bits else None) if idx == 0 else None,
+                    ping=ping_text if idx == 0 else None,
+                )
+        elif ping_text or used_actions or cat_id:
+            await thread.channel.send(content=ping_text, embed=discord.Embed(
+                title="Workflow Route Executed",
+                description=" • ".join(status_bits) if status_bits else f"Route: `{route_key}`",
+                color=discord.Color.orange(),
+                timestamp=datetime.now(timezone.utc),
+            ))
+
+        if cat_id:
+            try:
+                moved_cat_name = await self._move_thread_to_category(thread, cat_id)
+                if moved_cat_name:
+                    await thread.channel.send(f"📂 Moved ticket to category **`{moved_cat_name}`**.")
+            except Exception as exc:
+                await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
+
+        for cmd_line in pending_commands:
+            await self._invoke_modmail_command(thread, cmd_line)
 
     async def _flush_after_delay(self, thread) -> None:
         chan_id = thread.channel.id
@@ -914,7 +907,7 @@ class AITickets(commands.Cog):
             f"• `{p}aiticket info <text>` — Set server/game overview & rules\n"
             f"• `{p}aiticket learn` — Extract & save the Q&A from this ticket\n"
             f"• `{p}aiticket memory` / `forget <#>` — View or delete learned facts\n"
-            f"• `{p}aiticket routes` / `route remove <name>` — View or delete workflow routes"
+            f"• `{p}aiticket routes` / `route add` / `route remove <name>` — Manage workflow routes"
         )
 
     def _extract_direct_role_instruction(self, instruction: str) -> tuple[str, int] | None:
@@ -931,6 +924,38 @@ class AITickets(commands.Cog):
             if about_match:
                 label = re.sub(r"[^a-z0-9_]+", "_", about_match.group(1).strip().lower()).strip("_") or "role_roster"
         return label, rid
+
+    def _extract_direct_route_instruction(self, instruction: str, prefix: str) -> dict | None:
+        """Fallback parser when an instruction explicitly specifies an alias/snippet or category move."""
+        escaped_p = re.escape(prefix)
+        alias_matches = re.findall(rf"(?:^|\s){escaped_p}([a-z0-9_-]+)\b", instruction, flags=re.IGNORECASE)
+        if not alias_matches:
+            alias_matches = re.findall(r"\b(?:alias|snippet)\s+[`'\"]?-?([a-z0-9_-]+)[`'\"]?", instruction, flags=re.IGNORECASE)
+
+        cat_match = re.search(r"\bmove(?:\s+the\s+ticket)?\s+to\s+[`'\"]?([a-z0-9 _-]+?)[`'\"]?(?:,|\.| and | then |$)", instruction, flags=re.IGNORECASE)
+        role_match = re.search(r"\b(?:ping|role)\s+<@&?(\d{15,22})>?", instruction, flags=re.IGNORECASE)
+
+        if not alias_matches and not cat_match:
+            return None
+
+        trigger_match = re.search(
+            r"\b(?:when|if)\s+(?:someone|anyone|a\s+user|they)\s+(?:asks?\s+about|wants?\s+to|has|says?)\s+([a-z0-9 _-]{3,40}?)(?:,|\.| run | use | send | move | hand |$)",
+            instruction,
+            flags=re.IGNORECASE,
+        )
+        raw_name = trigger_match.group(1) if trigger_match else (alias_matches[0] if alias_matches else "custom_route")
+        route_name = re.sub(r"[^a-z0-9_]+", "_", raw_name.strip().lower()).strip("_")[:32] or "custom_route"
+
+        handoff = not bool(re.search(r"\b(?:don'?t|do\s+not|no)\s+hand\s*off\b", instruction, flags=re.IGNORECASE))
+
+        return {
+            "name": route_name,
+            "snippets": list(dict.fromkeys(s.lower() for s in alias_matches)),
+            "category": cat_match.group(1).strip() if cat_match else None,
+            "role_id": role_match.group(1) if role_match else None,
+            "handoff": handoff,
+            "description": instruction.strip(),
+        }
 
     @aiticket.command(name="teach")
     async def aiticket_teach(self, ctx, *, instruction: str):
@@ -1008,6 +1033,11 @@ class AITickets(commands.Cog):
             await self._save_role_lists(role_lists)
 
         raw_routes = parsed.get("routes")
+        if (not isinstance(raw_routes, list) or not raw_routes) and not saved_role_roster:
+            fallback_route = self._extract_direct_route_instruction(instruction, ctx.prefix)
+            if fallback_route:
+                raw_routes = [fallback_route]
+
         if isinstance(raw_routes, list) and raw_routes and not saved_role_roster:
             routes = await self._get_routes()
             for r in raw_routes:
@@ -1207,6 +1237,24 @@ class AITickets(commands.Cog):
                 f"  *Trigger:* {desc}"
             )
         await ctx.send("**Configured Workflow Routes:**\n" + "\n".join(lines)[:1900])
+
+    @aiticket_route.command(name="add", aliases=["create", "set"])
+    async def aiticket_route_add(self, ctx, name: str, action: str, *, description: str):
+        """Manually add a route: -ai route add host_training -operations When someone asks about host training"""
+        key = name.lower().strip().replace(" ", "_")
+        clean_action = action.lower().strip().lstrip(ctx.prefix)
+        snip_list = [] if clean_action in ("none", "null", "-") else [clean_action]
+
+        routes = await self._get_routes()
+        routes[key] = {
+            "snippets": snip_list,
+            "category_id": None,
+            "role_id": None,
+            "handoff": True,
+            "description": description.strip(),
+        }
+        await self._save_routes(routes)
+        await ctx.send(f"✅ Saved route **`{key}`** → Alias/Snippet: `{clean_action}` | Handoff: `True`")
 
     @aiticket_route.command(name="remove", aliases=["delete", "del"])
     async def aiticket_route_remove(self, ctx, name: str):
