@@ -458,6 +458,20 @@ class AITickets(commands.Cog):
 
     # -------------------- ALIAS, SNIPPET & CATEGORY HELPERS --------------------
 
+    def _make_virtual_message(self, base_msg, *, content: str, author):
+        fake_msg = copy.copy(base_msg)
+        fake_msg.id = 0
+        fake_msg.content = content
+        fake_msg.author = author
+        fake_msg.attachments = []
+        fake_msg.stickers = []
+
+        async def _noop_delete(*args, **kwargs):
+            return None
+
+        fake_msg.delete = _noop_delete
+        return fake_msg
+
     def _clean_reply_text(self, text: str) -> str:
         text = re.sub(
             r"(?:the\s+)?#[\w-]+\s*(?:channel\s*)?\(\s*(<#\d+>)\s*\)",
@@ -555,9 +569,7 @@ class AITickets(commands.Cog):
             return False
 
         try:
-            fake_msg = copy.copy(ref_msg)
-            fake_msg.content = full_command
-            fake_msg.author = invoker
+            fake_msg = self._make_virtual_message(ref_msg, content=full_command, author=invoker)
             await self.bot.process_commands(fake_msg)
             return True
         except Exception as exc:
@@ -700,11 +712,7 @@ class AITickets(commands.Cog):
             pass
 
         if ref_msg is not None and hasattr(thread, "reply"):
-            fake_msg = copy.copy(ref_msg)
-            fake_msg.content = trimmed
-            fake_msg.author = bot_member
-            fake_msg.attachments = []
-            fake_msg.stickers = []
+            fake_msg = self._make_virtual_message(ref_msg, content=trimmed, author=bot_member)
             await thread.reply(fake_msg)
             if combined_ping:
                 await thread.channel.send(content=combined_ping)
