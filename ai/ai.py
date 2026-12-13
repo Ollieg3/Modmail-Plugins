@@ -459,18 +459,22 @@ class AITickets(commands.Cog):
     # -------------------- ALIAS, SNIPPET & CATEGORY HELPERS --------------------
 
     def _make_virtual_message(self, base_msg, *, content: str, author):
-        fake_msg = copy.copy(base_msg)
-        fake_msg.id = 0
-        fake_msg.content = content
-        fake_msg.author = author
-        fake_msg.attachments = []
-        fake_msg.stickers = []
+        class _VirtualMessage:
+            def __init__(self, wrapped, new_content, new_author):
+                self._wrapped = wrapped
+                self.id = 0
+                self.content = new_content
+                self.author = new_author
+                self.attachments = []
+                self.stickers = []
 
-        async def _noop_delete(*args, **kwargs):
-            return None
+            async def delete(self, *args, **kwargs):
+                return None
 
-        fake_msg.delete = _noop_delete
-        return fake_msg
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+        return _VirtualMessage(base_msg, content, author)
 
     def _clean_reply_text(self, text: str) -> str:
         text = re.sub(
