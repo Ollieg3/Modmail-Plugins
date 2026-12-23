@@ -74,7 +74,7 @@ Guidelines:
 """
 
 
-LEARN_EXTRACTOR_PROMPT = """You analyze resolved Discord Modmail tickets (transcript, category moves, and staff actions taken) to propose reusable support knowledge or workflow routes.
+LEARN_EXTRACTOR_PROMPT = """You analyze resolved Discord Modmail tickets (transcript, category moves, staff actions, and EXISTING knowledge/routes) to propose smart, reusable updates.
 Return VALID JSON ONLY in this exact format:
 
 {
@@ -91,9 +91,11 @@ Return VALID JSON ONLY in this exact format:
 }
 
 Rules:
-- If the ticket is private/one-off (a specific user's ban appeal, a player report, personal drama, or unresolved), set "should_learn": false and "type": "none".
-- If staff answered a reusable question/policy with text only (no routing alias/command/category move needed), set "should_learn": true, "type": "fact", and write ONE clean, self-contained sentence in "fact" (no usernames or private details).
-- If staff used a routing alias/command or moved the ticket to a department category to handle a recurring type of request, set "should_learn": true, "type": "route", fill in "route" cleanly (without leading `-` on snippets), and put any extra reply wording into "fact" (or null if none).
+- If the ticket is private/one-off (a specific user's ban appeal, a report against a specific person, personal drama, or unresolved), set "should_learn": false and "type": "none".
+- If EXISTING KNOWLEDGE or EXISTING ROUTES already covers the exact same answer/action with no correction or new detail, set "should_learn": false and "type": "none" to avoid duplicates.
+- If the AI gave a wrong/incomplete answer and Staff corrected it, ALWAYS set "should_learn": true and write the corrected, clean rule.
+- If staff answered a reusable question/policy/fact with text only (e.g., who holds a role/title, a command to use, a rule, a link, or a FAQ), set "should_learn": true, "type": "fact", and write ONE clean, self-contained sentence in "fact" (no ticket usernames or private details).
+- If staff used a routing alias/command (excluding reply/close-only noise unless part of a workflow) or moved the ticket to a specific department category to handle a recurring type of request, set "should_learn": true, "type": "route", fill in "route" cleanly (without leading `-` on snippets), and put any extra reply wording into "fact" (or null if none).
 """
 
 
@@ -273,6 +275,7 @@ class AITickets(commands.Cog):
         self._ai_reply_counts = {}
         self._ticket_actions = {}
         self._ticket_categories = {}
+        self._ticket_logs = {}
 
     # -------------------- CORE PERMISSIONS CHECK --------------------
 
@@ -750,7 +753,14 @@ class AITickets(commands.Cog):
         review_chan_id = await self._get_review_channel_id()
         review_chan = guild.get_channel(int(review_chan_id)) if (guild and review_chan_id) else None
 
-        lines = await self._read_channel_transcript(channel, limit=25)
+        # Use in-memory cache first so instant channel deletion on close never loses messages
+        lines = list(self._ticket_logs.pop(channel.id, []))
+        if len(lines) < 2:
+            try:
+                lines = await self._read_channel_transcript(channel, limit=25)
+            except Exception:
+                lines = []
+
         if len(lines) < 2:
             self._ticket_actions.pop(channel.id, None)
             self._ticket_categories.pop(channel.id, None)
@@ -763,13 +773,26 @@ class AITickets(commands.Cog):
         if initial_cat_id and current_cat_id and initial_cat_id != current_cat_id:
             actions.append(f"moved_to_category: {current_cat_name}")
 
+        has_staff = any(line.startswith("Staff:") for line in lines) or bool(actions)
+        if not has_staff:
+            return None
+
+        existing_facts = await self._get_learned_items()
+        existing_routes = await self._get_routes()
+        facts_block = "\n".join(f"- {f}" for f in existing_facts[-25:]) if existing_facts else "None."
+        routes_block = "\n".join(
+            f"- {k}: {v.get('description', '')} (aliases: {self._get_route_snippets(v)})"
+            for k, v in existing_routes.items()
+        ) if existing_routes else "None."
+
         action_str = ", ".join(actions) if actions else "None"
         transcript = "\n".join(lines[-20:])
 
         raw = await self._generate_with_retry(
             LEARN_EXTRACTOR_PROMPT,
             (
-                f"Initial Category ID: {initial_cat_id or 'None'}\n"
+                f"EXISTING KNOWLEDGE:\n{facts_block}\n\n"
+                f"EXISTING ROUTES:\n{routes_block}\n\n"
                 f"Final Category: {current_cat_name}\n"
                 f"Staff Commands/Aliases Used: {action_str}\n\n"
                 f"Ticket Transcript:\n{transcript}"
@@ -1370,259 +1393,4 @@ class AITickets(commands.Cog):
             if found_kind
             else "warning: not found in aliases or snippets yet."
         )
-        await ctx.send(f"✅ New-ticket auto-greeting set to **`{clean}`** ({status})")
-
-    @aiticket.command(name="toggle")
-    async def aiticket_toggle(self, ctx):
-        new_state = not await self._is_enabled()
-        await self._update_settings({"enabled": new_state})
-        await ctx.send(f"Support Auto-Responder is now **{'ON' if new_state else 'OFF'}**.")
-
-    @aiticket.command(name="on", aliases=["enable"])
-    async def aiticket_on(self, ctx):
-        await self._update_settings({"enabled": True})
-        await ctx.send("Support Auto-Responder is now **ON**.")
-
-    @aiticket.command(name="off", aliases=["disable"])
-    async def aiticket_off(self, ctx):
-        await self._update_settings({"enabled": False})
-        await ctx.send("Support Auto-Responder is now **OFF**.")
-
-    @aiticket.command(name="info")
-    async def aiticket_info(self, ctx, *, text: str = None):
-        if not text:
-            current = await self._get_server_info()
-            if not current:
-                await ctx.send(f"No server info set yet. Run `{ctx.prefix}aiticket info <your server/game info and rules>`.")
-            else:
-                await ctx.send(f"**Current Server & Rules Info:**\n{current[:1900]}")
-            return
-        await self._update_settings({"server_info": text.strip()})
-        await ctx.send("✅ Updated base server/game info & rules in database!")
-
-    @aiticket.command(name="ping")
-    async def aiticket_ping(self, ctx, role_id: str = None):
-        if not role_id:
-            current = await self._get_handoff_ping()
-            await ctx.send(f"Default staff escalation ping: {current if current else '`None`'}")
-            return
-        if role_id.lower() in ("none", "off", "clear"):
-            await self._update_settings({"handoff_ping": ""})
-            await ctx.send("Cleared default staff escalation ping.")
-            return
-        clean_id = "".join(ch for ch in role_id if ch.isdigit())
-        if not clean_id:
-            await ctx.send("Please provide a valid Role ID (or `none`).")
-            return
-        ping_str = f"<@&{clean_id}>"
-        await self._update_settings({"handoff_ping": ping_str})
-        await ctx.send(f"✅ Default staff escalation ping set to {ping_str}.")
-
-    @aiticket.group(name="route", aliases=["routes"], invoke_without_command=True)
-    async def aiticket_route(self, ctx):
-        routes = await self._get_routes()
-        if not routes:
-            p = ctx.prefix
-            await ctx.send(
-                "No workflow routes set yet.\n"
-                f"Teach one naturally with:\n`{p}aiticket teach when someone wants to appeal, send the -appeal alias and move the ticket to Appeals`"
-            )
-            return
-        lines = []
-        for name, cfg in routes.items():
-            snip_list = self._get_route_snippets(cfg)
-            if snip_list:
-                parts = []
-                for s in snip_list:
-                    fk, _ = self._lookup_alias_or_snippet(s)
-                    if not fk and self.bot.get_command(s):
-                        fk = "command"
-                    parts.append(f"`{s}` ({f'OK ({fk})' if fk else 'Not found'})")
-                snip_display = ", ".join(parts)
-            else:
-                snip_display = "`None` (N/A)"
-
-            cat_id = cfg.get("category_id")
-            cat_obj = ctx.guild.get_channel(int(cat_id)) if cat_id else None
-            cat_str = f"`{cat_obj.name}`" if cat_obj else (f"`{cat_id}` (missing)" if cat_id else "None")
-            role_id = cfg.get("role_id")
-            role_str = f"<@&{role_id}>" if role_id else "None"
-            handoff = cfg.get("handoff", True)
-            desc = cfg.get("description", "")
-            lines.append(
-                f"• **{name}** — Aliases/Snippets: {snip_display} | Category: {cat_str} | Ping: {role_str} | Handoff: `{handoff}`\n"
-                f"  *Trigger:* {desc}"
-            )
-        await ctx.send("**Configured Workflow Routes:**\n" + "\n".join(lines)[:1900])
-
-    @aiticket_route.command(name="add", aliases=["create", "set"])
-    async def aiticket_route_add(self, ctx, name: str, action: str, *, description: str):
-        """Manually add a route: -ai route add host_training -operations When someone asks about host training"""
-        key = name.lower().strip().replace(" ", "_")
-        clean_action = action.lower().strip().lstrip(ctx.prefix)
-        snip_list = [] if clean_action in ("none", "null", "-") else [clean_action]
-
-        routes = await self._get_routes()
-        routes[key] = {
-            "snippets": snip_list,
-            "category_id": None,
-            "role_id": None,
-            "handoff": True,
-            "description": description.strip(),
-        }
-        await self._save_routes(routes)
-        await ctx.send(f"✅ Saved route **`{key}`** → Alias/Snippet: `{clean_action}` | Handoff: `True`")
-
-    @aiticket_route.command(name="remove", aliases=["delete", "del"])
-    async def aiticket_route_remove(self, ctx, name: str):
-        key = name.lower().strip()
-        routes = await self._get_routes()
-        if key not in routes:
-            await ctx.send(f"Route `{key}` not found. Check `{ctx.prefix}aiticket routes`.")
-            return
-        del routes[key]
-        await self._save_routes(routes)
-        await ctx.send(f"🗑️ Removed workflow route **`{key}`**.")
-
-    @aiticket.command(name="learn")
-    async def aiticket_learn(self, ctx):
-        if not self.client:
-            await ctx.send("⚠️ `GROQ_API_KEY` is not configured.")
-            return
-        async with ctx.typing():
-            try:
-                learned = await self._propose_learn_from_channel(ctx.channel)
-            except Exception as exc:
-                await ctx.send(f"⚠️ Failed to learn from this ticket: `{exc}`")
-                return
-
-        if not learned:
-            await ctx.send(
-                "ℹ️ Nothing reusable found to propose or save. "
-                f"You can still teach it manually with `{ctx.prefix}aiticket teach <info>`."
-            )
-            return
-
-        review_chan_id = await self._get_review_channel_id()
-        if review_chan_id:
-            await ctx.send(f"🧠 Sent a proposed auto-learn update to <#{review_chan_id}> for approval.")
-        else:
-            await ctx.send(f"🧠 Learned from this ticket and saved:\n> {learned}")
-
-    @aiticket.command(name="autolearn")
-    async def aiticket_autolearn(self, ctx):
-        new_state = not await self._is_autolearn_enabled()
-        await self._update_settings({"autolearn": new_state})
-        await ctx.send(f"Auto-Learn on ticket close is now **{'ON' if new_state else 'OFF'}**.")
-
-    @aiticket.command(name="memory", aliases=["list"])
-    async def aiticket_memory(self, ctx):
-        items = await self._get_learned_items()
-        if not items:
-            await ctx.send(f"Memory is empty. Use `{ctx.prefix}aiticket teach <info>` to add facts!")
-            return
-        lines = [f"**{i}.** {item}" for i, item in enumerate(items, start=1)]
-        text = "\n".join(lines)
-        await ctx.send(f"**Learned Knowledge ({len(items)}):**\n{text[:1900]}")
-
-    @aiticket.command(name="forget", aliases=["delete", "remove"])
-    async def aiticket_forget(self, ctx, index: int):
-        removed = await self._remove_learned_item(index)
-        if not removed:
-            await ctx.send(f"Invalid number. Check `{ctx.prefix}aiticket memory` first.")
-            return
-        await ctx.send(f"🗑️ Removed item **#{index}**:\n> {removed}")
-
-    @aiticket.command(name="model")
-    async def aiticket_model(self, ctx, model_name: str = None):
-        if not model_name:
-            current = await self._get_model() if self.client else "N/A"
-            await ctx.send(f"Current Groq model: `{current}`")
-            return
-        if model_name.lower() == "auto":
-            await self.coll.update_one(
-                {"_id": "settings"},
-                {"$unset": {"model": ""}},
-                upsert=True,
-            )
-            self._resolved_model = None
-            discovered = await self._get_model(force_refresh=True)
-            await ctx.send(f"Groq model reset to auto-detect (`{discovered}`).")
-            return
-        self._resolved_model = model_name
-        await self._update_settings({"model": model_name})
-        await ctx.send(f"Groq model updated to `{model_name}`.")
-
-    # -------------------- MODMAIL EVENTS --------------------
-
-    @commands.Cog.listener()
-    async def on_command(self, ctx):
-        if not ctx.guild or not ctx.channel or getattr(ctx.author, "bot", False):
-            return
-        chan_id = ctx.channel.id
-        if chan_id not in self._mod_active_channels and chan_id not in self._ticket_categories:
-            return
-        cmd_name = (ctx.invoked_with or "").lower()
-        if not cmd_name or cmd_name in ("ai", "aiticket", "reply", "r", "areply", "ar", "freply", "fr", "fareply", "far"):
-            return
-        self._ticket_actions.setdefault(chan_id, []).append(f"command: {cmd_name}")
-
-    @commands.Cog.listener()
-    async def on_thread_ready(self, thread, creator, category, initial_message):
-        chan_id = thread.channel.id
-        self._ticket_categories[chan_id] = getattr(thread.channel, "category_id", None) or getattr(category, "id", None)
-
-        if await self._is_enabled():
-            greeting_name = await self._get_greeting_snippet()
-            if greeting_name:
-                kind, resolved_text = await self._resolve_action_text(greeting_name, thread)
-                if resolved_text:
-                    if kind == "command":
-                        await self._invoke_modmail_command(thread, resolved_text)
-                    else:
-                        try:
-                            await self._send_dm_and_log(
-                                thread=thread,
-                                text=resolved_text,
-                                log_title=f"Support Team Auto-Greeting ({kind}: `{greeting_name}`)",
-                                color=discord.Color.blurple(),
-                            )
-                            self._greeted_channels.add(chan_id)
-                        except Exception as exc:
-                            await thread.channel.send(f"⚠️ Could not send auto-greeting: `{exc}`")
-
-        if initial_message:
-            self._queue_user_message(thread, initial_message.content or "")
-
-    @commands.Cog.listener()
-    async def on_thread_reply(self, thread, from_mod, message, anonymous, plain):
-        chan_id = thread.channel.id
-        self._ticket_categories.setdefault(chan_id, getattr(thread.channel, "category_id", None))
-        if from_mod:
-            author_id = getattr(getattr(message, "author", None), "id", None)
-            if author_id != getattr(self.bot.user, "id", None):
-                self._mod_active_channels.add(chan_id)
-            return
-        if message:
-            self._queue_user_message(thread, message.content or "")
-
-    @commands.Cog.listener()
-    async def on_thread_close(self, thread, closer, silent, delete_channel, message, scheduled):
-        chan_id = thread.channel.id
-        had_mod_reply = chan_id in self._mod_active_channels
-        self._mod_active_channels.discard(chan_id)
-        self._greeted_channels.discard(chan_id)
-        self._ai_reply_counts.pop(chan_id, None)
-
-        if not had_mod_reply or not await self._is_autolearn_enabled():
-            self._ticket_actions.pop(chan_id, None)
-            self._ticket_categories.pop(chan_id, None)
-            return
-        try:
-            await self._propose_learn_from_channel(thread.channel)
-        except Exception:
-            pass
-
-
-async def setup(bot):
-    await bot.add_cog(AITickets(bot))
+        await ctx.send(f"✅ New
