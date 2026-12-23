@@ -126,7 +126,7 @@ def build_system_prompt(
 ) -> str:
     base_section = server_info.strip() if server_info.strip() else "No server overview set yet."
     learned_section = (
-        "\n".join(f"- {item}" for item in learned_items[-50:])
+        "\n".join(f"- {item}" for item in learned_items[-35:])
         if learned_items
         else "None yet."
     )
@@ -194,7 +194,7 @@ RULES FOR "reply" AND "needs_staff":
 {greeting_note}
 
 SERVER & RULES INFO:
-{base_section}
+{base_section[:1200]}
 
 LIVE ROLE ROSTERS:
 {roster_section}
@@ -353,9 +353,9 @@ class AITickets(commands.Cog):
         combined = re.sub(r"\s+", " ", combined).strip()
         if not combined:
             return None
-        return combined[:1500]
+        return combined[:550]
 
-    async def _sync_watch_channels(self, limit_per_channel: int = 100) -> tuple[int, int]:
+    async def _sync_watch_channels(self, limit_per_channel: int = 40) -> tuple[int, int]:
         synced_channels = 0
         total_items = 0
         for cid, label in WATCH_CHANNEL_IDS.items():
@@ -397,11 +397,11 @@ class AITickets(commands.Cog):
         await self.bot.wait_until_ready()
         await asyncio.sleep(2)
         try:
-            await self._sync_watch_channels(limit_per_channel=100)
+            await self._sync_watch_channels(limit_per_channel=40)
         except Exception:
             pass
 
-    def _retrieve_channel_context(self, query_text: str, max_items: int = 15) -> list[str]:
+    def _retrieve_channel_context(self, query_text: str, max_items: int = 6) -> list[str]:
         if not self._channel_index:
             return []
 
@@ -432,7 +432,7 @@ class AITickets(commands.Cog):
         scored = []
         for cid, entries in self._channel_index.items():
             if cid == COMING_SESSIONS_CHANNEL_ID and wants_sessions:
-                for e in entries[-3:]:
+                for e in entries[-2:]:
                     scored.append((100, e))
 
             for e in entries:
@@ -449,8 +449,9 @@ class AITickets(commands.Cog):
             if sig in seen:
                 continue
             seen.add(sig)
-            prefix = f"[{e['label']} • #{e['channel_name']} • {e['date']}]"
-            results.append(f"- {prefix} {e['text']}")
+            snippet = e["text"][:350]
+            prefix = f"[{e['label']} • #{e['channel_name']}]"
+            results.append(f"- {prefix} {snippet}")
             if len(results) >= max_items:
                 break
 
@@ -603,7 +604,7 @@ class AITickets(commands.Cog):
         items = await self._get_learned_items()
         if entry and entry not in items:
             items.append(entry)
-            items = items[-75:]
+            items = items[-50:]
             await self.coll.update_one(
                 {"_id": "knowledge"},
                 {"$set": {"items": items}},
@@ -1251,11 +1252,11 @@ class AITickets(commands.Cog):
         if not await self._is_enabled() or OpenAI is None or not self.client:
             return
 
-        history_lines = await self._read_channel_transcript(thread.channel, limit=10)
+        history_lines = await self._read_channel_transcript(thread.channel, limit=8)
         combined_text = "\n".join(messages)
         user_context = self._get_recipient_context(thread)
         if history_lines:
-            context_block = "\n".join(history_lines[-6:])
+            context_block = "\n".join(history_lines[-4:])
             prompt = (
                 f"Ticket Opener: {user_context}\n"
                 f"Recent Ticket History:\n{context_block}\n\n"
@@ -1268,7 +1269,7 @@ class AITickets(commands.Cog):
         learned_items = await self._get_learned_items()
         routes = await self._get_routes()
         role_rosters = await self._resolve_role_rosters(getattr(thread.channel, "guild", None))
-        channel_context = self._retrieve_channel_context(combined_text + " " + " ".join(history_lines[-4:]))
+        channel_context = self._retrieve_channel_context(combined_text + " " + " ".join(history_lines[-3:]))
         greeting_rule = await self._get_greeting_rule()
         was_greeted = chan_id in self._greeted_channels
         self._greeted_channels.discard(chan_id)
@@ -1339,7 +1340,7 @@ class AITickets(commands.Cog):
     async def aiticket_sync(self, ctx):
         """Re-read recent messages, embeds & components from all watched channels."""
         async with ctx.typing():
-            chans, items = await self._sync_watch_channels(limit_per_channel=100)
+            chans, items = await self._sync_watch_channels(limit_per_channel=40)
         await ctx.send(f"✅ Synced **`{chans}/{len(WATCH_CHANNEL_IDS)}`** watched channels (**`{items}`** messages/embeds indexed).")
 
     @aiticket.command(name="reviewchannel", aliases=["logchannel", "approvals"])
@@ -1792,8 +1793,8 @@ class AITickets(commands.Cog):
             "date": ts,
             "text": flat,
         })
-        if len(bucket) > 100:
-            self._channel_index[message.channel.id] = bucket[-100:]
+        if len(bucket) > 60:
+            self._channel_index[message.channel.id] = bucket[-60:]
 
     @commands.Cog.listener()
     async def on_command(self, ctx):
