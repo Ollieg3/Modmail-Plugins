@@ -28,6 +28,22 @@ PREFERRED_MODEL_HINTS = (
     "llama",
 )
 
+# Public/approved channel IDs the bot can read across servers (no exec/staff leaks)
+WATCH_CHANNEL_IDS = {
+    1216414052629217394: "General / Info",
+    1551201216560758975: "Announcements / Info",
+    1302625390833172511: "Announcements / Info",
+    432548876277252096: "Announcements / Info",
+    1553727747333816380: "Announcements / Info",
+    1095434260736905306: "Announcements / Info",
+    1551232796092268684: "Announcements / Info",
+    1551232619696488559: "Announcements / Info",
+    1584313651052158986: "Announcements / Info",
+    1552759131046154403: "Coming Sessions",
+}
+
+COMING_SESSIONS_CHANNEL_ID = 1552759131046154403
+
 
 TEACH_PARSER_PROMPT = """You are a configuration parser for a Discord Modmail support plugin.
 A staff member gave an `-aiticket teach` instruction in natural language.
@@ -104,6 +120,7 @@ def build_system_prompt(
     learned_items: list[str],
     routes: dict,
     role_rosters: list[str] | None = None,
+    channel_context: list[str] | None = None,
     greeting_sent: bool = False,
     greeting_rule: str = "",
 ) -> str:
@@ -117,6 +134,11 @@ def build_system_prompt(
         "\n".join(role_rosters)
         if role_rosters
         else "None configured."
+    )
+    channel_section = (
+        "\n".join(channel_context)
+        if channel_context
+        else "No matching channel announcements found."
     )
     route_lines = (
         "\n".join(
@@ -159,15 +181,16 @@ RULES FOR "route":
 
 RULES FOR "reply" AND "needs_staff":
 1. Write naturally like a real, helpful human support team member—warm, relaxed, and conversational, never robotic. Follow any tone/style/formatting instructions in Learned Knowledge.
-2. Rely ONLY on the Server Info, Live Role Rosters, Learned Knowledge, and current ticket conversation for facts.
+2. Rely ONLY on the Server Info, Live Role Rosters, Relevant Channel Announcements/Embeds, Learned Knowledge, and current ticket conversation for facts.
 3. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
 4. When mentioning a channel by ID, output ONLY `<#channel_id>` (never `#name (<#channel_id>)`).
-5. LIVE ROLE ROSTERS & MEMBER CHECKS: When a user asks who holds a role/title, who else is in a role, or whether a specific person/username is in a role, check LIVE ROLE ROSTERS directly. List the matching members or state clearly whether that person is or isn't in the roster with "route": "none" and "needs_staff": false. Do NOT say you will check later or escalate to staff for roster lookups when the roster is already listed above.
-6. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
-7. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
-8. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
-9. Never include raw user IDs, role IDs, or internal formatting tags (such as "username:" or "ID:") in replies to users; refer to people naturally by name or @username.
-10. Keep "reply" clear and concise.
+5. LIVE ROLE ROSTERS & MEMBER CHECKS: When a user asks who holds a role/title, who else is in a role, or whether a specific person/username is in a role, check LIVE ROLE ROSTERS directly. List the matching members or state clearly whether that person is or isn't in the roster with "route": "none" and "needs_staff": false.
+6. COMING SESSIONS & ANNOUNCEMENTS: Use Relevant Channel Announcements/Embeds to answer questions about upcoming sessions, updates, giveaways, events, and schedules directly with "route": "none" and "needs_staff": false.
+7. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
+8. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
+9. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
+10. Never include raw user IDs, role IDs, or internal formatting tags (such as "username:" or "ID:") in replies to users; refer to people naturally by name or @username.
+11. Keep "reply" clear and concise.
 {greeting_note}
 
 SERVER & RULES INFO:
@@ -175,6 +198,9 @@ SERVER & RULES INFO:
 
 LIVE ROLE ROSTERS:
 {roster_section}
+
+RELEVANT CHANNEL ANNOUNCEMENTS & EMBEDS:
+{channel_section}
 
 LEARNED KNOWLEDGE & STYLE NOTES:
 {learned_section}
@@ -276,6 +302,124 @@ class AITickets(commands.Cog):
         self._ticket_actions = {}
         self._ticket_categories = {}
         self._ticket_logs = {}
+
+        # Indexed messages/embeds from WATCH_CHANNEL_IDS: {channel_id: [ {text, date, label} ]}
+        self._channel_index = {}
+        self._sync_task = None
+
+    async def cog_load(self):
+        self._sync_task = asyncio.create_task(self._initial_sync())
+
+    def cog_unload(self):
+        if self._sync_task and not self._sync_task.done():
+            self._sync_task.cancel()
+
+    # -------------------- WATCH CHANNEL INDEXING --------------------
+
+    def _flatten_message(self, msg: discord.Message, label: str) -> str | None:
+        parts = []
+        if msg.content and msg.content.strip():
+            parts.append(msg.content.strip())
+        for emb in msg.embeds:
+            if emb.title:
+                parts.append(emb.title.strip())
+            if emb.description:
+                parts.append(emb.description.strip())
+            for field in emb.fields:
+                name = (field.name or "").strip()
+                val = (field.value or "").strip()
+                if name or val:
+                    parts.append(f"{name}: {val}" if name else val)
+            if emb.footer and emb.footer.text:
+                parts.append(emb.footer.text.strip())
+
+        combined = " | ".join(p for p in parts if p)
+        combined = re.sub(r"\s+", " ", combined).strip()
+        if not combined:
+            return None
+        return combined[:900]
+
+    async def _sync_watch_channels(self, limit_per_channel: int = 40) -> tuple[int, int]:
+        synced_channels = 0
+        total_items = 0
+        for cid, label in WATCH_CHANNEL_IDS.items():
+            chan = self.bot.get_channel(cid)
+            if chan is None:
+                try:
+                    chan = await self.bot.fetch_channel(cid)
+                except Exception:
+                    continue
+            if not hasattr(chan, "history"):
+                continue
+
+            entries = []
+            try:
+                async for msg in chan.history(limit=limit_per_channel, oldest_first=False):
+                    flat = self._flatten_message(msg, label)
+                    if not flat:
+                        continue
+                    ts = msg.created_at.strftime("%Y-%m-%d %H:%M UTC") if msg.created_at else ""
+                    entries.append({
+                        "channel_id": cid,
+                        "channel_name": getattr(chan, "name", label),
+                        "label": label,
+                        "date": ts,
+                        "text": flat,
+                    })
+            except Exception:
+                continue
+
+            entries.reverse()
+            self._channel_index[cid] = entries
+            synced_channels += 1
+            total_items += len(entries)
+        return synced_channels, total_items
+
+    async def _initial_sync(self):
+        await self.bot.wait_until_ready()
+        await asyncio.sleep(2)
+        try:
+            await self._sync_watch_channels(limit_per_channel=40)
+        except Exception:
+            pass
+
+    def _retrieve_channel_context(self, query_text: str, max_items: int = 12) -> list[str]:
+        if not self._channel_index:
+            return []
+
+        q_lower = (query_text or "").lower()
+        stop_words = {"the", "and", "for", "that", "this", "with", "you", "your", "are", "have", "from", "what", "when", "where", "who", "how", "can", "will", "just", "about", "there", "here"}
+        words = [w for w in re.findall(r"[a-z0-9]{3,}", q_lower) if w not in stop_words]
+        wants_sessions = any(k in q_lower for k in ("session", "coming", "next", "schedule", "time", "when", "host", "race", "event", "today", "tomorrow", "tonight"))
+
+        scored = []
+        for cid, entries in self._channel_index.items():
+            # Always include the latest 3 posts from Coming Sessions if user asks about sessions/events
+            if cid == COMING_SESSIONS_CHANNEL_ID and wants_sessions:
+                for e in entries[-3:]:
+                    scored.append((100, e))
+
+            for e in entries:
+                text_l = e["text"].lower()
+                hits = sum(1 for w in words if w in text_l)
+                if hits > 0:
+                    scored.append((hits, e))
+
+        # Sort by relevance score descending, deduplicate by text
+        scored.sort(key=lambda x: x[0], reverse=True)
+        seen = set()
+        results = []
+        for _, e in scored:
+            sig = e["text"][:100]
+            if sig in seen:
+                continue
+            seen.add(sig)
+            prefix = f"[{e['label']} • #{e['channel_name']} • {e['date']}]"
+            results.append(f"- {prefix} {e['text']}")
+            if len(results) >= max_items:
+                break
+
+        return results
 
     # -------------------- CORE PERMISSIONS CHECK --------------------
 
@@ -639,7 +783,6 @@ class AITickets(commands.Cog):
         return text
 
     def _parse_alias_command(self, alias_cmd: str, thread) -> tuple[bool, str]:
-        """Return (is_dm_reply, text_or_command)."""
         text = alias_cmd.strip()
         if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
             text = text[1:-1].strip()
@@ -664,7 +807,6 @@ class AITickets(commands.Cog):
         return False, f"{self.bot.prefix}{cmd_line}"
 
     async def _invoke_modmail_command(self, thread, full_command: str) -> bool:
-        """Execute a Modmail command/alias natively inside the ticket channel."""
         channel = thread.channel
         guild = getattr(channel, "guild", None)
         invoker = getattr(guild, "owner", None) or self.bot.user
@@ -1091,6 +1233,7 @@ class AITickets(commands.Cog):
         learned_items = await self._get_learned_items()
         routes = await self._get_routes()
         role_rosters = await self._resolve_role_rosters(getattr(thread.channel, "guild", None))
+        channel_context = self._retrieve_channel_context(combined_text + " " + " ".join(history_lines[-4:]))
         greeting_rule = await self._get_greeting_rule()
         was_greeted = chan_id in self._greeted_channels
         self._greeted_channels.discard(chan_id)
@@ -1100,6 +1243,7 @@ class AITickets(commands.Cog):
             learned_items,
             routes,
             role_rosters=role_rosters,
+            channel_context=channel_context,
             greeting_sent=was_greeted,
             greeting_rule=greeting_rule,
         )
@@ -1132,16 +1276,19 @@ class AITickets(commands.Cog):
         review_chan_id = await self._get_review_channel_id()
         review_display = f"<#{review_chan_id}>" if review_chan_id else "`None`"
         current_model = await self._get_model() if self.client else "N/A"
+        indexed_total = sum(len(v) for v in self._channel_index.values())
         p = ctx.prefix
         await ctx.send(
             f"**Support Auto-Responder:** `{'ON' if enabled else 'OFF'}` | "
             f"**Auto-Learn:** `{'ON' if autolearn else 'OFF'}` | "
             f"**Review Channel:** {review_display} | "
             f"**Model:** `{current_model}`\n"
-            f"**Greeting Alias/Snippet:** `{greeting if greeting else 'None'}` | "
+            f"**Watched Channels:** `{len(self._channel_index)}/{len(WATCH_CHANNEL_IDS)}` (`{indexed_total}` posts indexed) | "
+            f"**Greeting:** `{greeting if greeting else 'None'}` | "
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
             f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}` | **Role Rosters:** `{len(role_lists)}`\n\n"
             f"**Setup & Training Commands:**\n"
+            f"• `{p}aiticket sync` — Re-sync all watched channels & embeds now\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
             f"• `{p}aiticket reviewchannel <#channel|off>` — Set where auto-learn approvals are sent\n"
             f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, roles, or multi-step routes\n"
@@ -1152,6 +1299,13 @@ class AITickets(commands.Cog):
             f"• `{p}aiticket memory` / `forget <#>` — View or delete learned facts\n"
             f"• `{p}aiticket routes` / `route add` / `route remove <name>` — Manage workflow routes"
         )
+
+    @aiticket.command(name="sync", aliases=["resync", "refresh"])
+    async def aiticket_sync(self, ctx):
+        """Re-read recent messages & embeds from all watched channels."""
+        async with ctx.typing():
+            chans, items = await self._sync_watch_channels(limit_per_channel=50)
+        await ctx.send(f"✅ Synced **`{chans}/{len(WATCH_CHANNEL_IDS)}`** watched channels (**`{items}`** messages/embeds indexed).")
 
     @aiticket.command(name="reviewchannel", aliases=["logchannel", "approvals"])
     async def aiticket_reviewchannel(self, ctx, channel: discord.TextChannel = None):
@@ -1179,7 +1333,6 @@ class AITickets(commands.Cog):
         return label, rid
 
     def _extract_direct_route_instruction(self, instruction: str, prefix: str) -> dict | None:
-        """Fallback parser when an instruction explicitly specifies an alias/snippet or category move."""
         escaped_p = re.escape(prefix)
         alias_matches = re.findall(rf"(?:^|\s){escaped_p}([a-z0-9_-]+)\b", instruction, flags=re.IGNORECASE)
         if not alias_matches:
@@ -1212,7 +1365,6 @@ class AITickets(commands.Cog):
 
     @aiticket.command(name="teach")
     async def aiticket_teach(self, ctx, *, instruction: str):
-        """Teach facts, rules, tone, greetings, role rosters, or multi-step workflow routes."""
         direct_role = self._extract_direct_role_instruction(instruction)
         has_action_keyword = bool(re.search(r"\b(alias|snippet|category|move\s+to|-\w+)\b", instruction, flags=re.IGNORECASE))
 
@@ -1356,7 +1508,6 @@ class AITickets(commands.Cog):
 
     @aiticket.command(name="roles", aliases=["role", "roster"])
     async def aiticket_roles(self, ctx, action_or_label: str = None, role_id: str = None):
-        """View or remove live Discord role rosters (e.g. -ai roles remove executives)."""
         role_lists = await self._get_role_lists()
         if not action_or_label:
             if not role_lists:
@@ -1493,7 +1644,6 @@ class AITickets(commands.Cog):
 
     @aiticket_route.command(name="add", aliases=["create", "set"])
     async def aiticket_route_add(self, ctx, name: str, action: str, *, description: str):
-        """Manually add a route: -ai route add host_training -operations When someone asks about host training"""
         key = name.lower().strip().replace(" ", "_")
         clean_action = action.lower().strip().lstrip(ctx.prefix)
         snip_list = [] if clean_action in ("none", "null", "-") else [clean_action]
@@ -1589,7 +1739,27 @@ class AITickets(commands.Cog):
         await self._update_settings({"model": model_name})
         await ctx.send(f"Groq model updated to `{model_name}`.")
 
-    # -------------------- MODMAIL EVENTS --------------------
+    # -------------------- DISCORD & MODMAIL EVENTS --------------------
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.channel.id not in WATCH_CHANNEL_IDS:
+            return
+        label = WATCH_CHANNEL_IDS[message.channel.id]
+        flat = self._flatten_message(message, label)
+        if not flat:
+            return
+        ts = message.created_at.strftime("%Y-%m-%d %H:%M UTC") if message.created_at else ""
+        bucket = self._channel_index.setdefault(message.channel.id, [])
+        bucket.append({
+            "channel_id": message.channel.id,
+            "channel_name": getattr(message.channel, "name", label),
+            "label": label,
+            "date": ts,
+            "text": flat,
+        })
+        if len(bucket) > 60:
+            self._channel_index[message.channel.id] = bucket[-60:]
 
     @commands.Cog.listener()
     async def on_command(self, ctx):
