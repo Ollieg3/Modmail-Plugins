@@ -185,7 +185,7 @@ RULES FOR "reply" AND "needs_staff":
 3. NEVER guess or invent game mechanics, dates, ranks, perks, refunds, or rule outcomes.
 4. When mentioning a channel by ID, output ONLY `<#channel_id>` (never `#name (<#channel_id>)`).
 5. LIVE ROLE ROSTERS & MEMBER CHECKS: When a user asks who holds a role/title, who else is in a role, or whether a specific person/username is in a role, check LIVE ROLE ROSTERS directly. List the matching members or state clearly whether that person is or isn't in the roster with "route": "none" and "needs_staff": false.
-6. COMING SESSIONS & ANNOUNCEMENTS: Use Relevant Channel Announcements/Embeds to answer questions about upcoming sessions, updates, giveaways, events, and schedules directly with "route": "none" and "needs_staff": false.
+6. COMING SESSIONS & ANNOUNCEMENTS: Use Relevant Channel Announcements/Embeds to answer questions about upcoming sessions, updates, giveaways, events, perks, rules, and schedules directly with "route": "none" and "needs_staff": false.
 7. If a multi-step rule in Learned Knowledge says to ask a clarifying question first before triggering a route, ask that question with "route": "none" and "needs_staff": false until they answer.
 8. If a message is completely off-topic and unrelated to the server, game, or support (e.g., recipes, homework, general trivia, random banter), politely tell them you can only help with server and support questions, do not fulfill the off-topic request, and set "needs_staff": false.
 9. If a genuine support question is NOT answered below or requires senior staff/moderator action (such as ban/mute appeals, player reports, role/rank changes, or account issues), set "needs_staff": true and let them know naturally that someone from the team will look into it shortly (optionally asking 1-2 quick clarifying questions if helpful).
@@ -303,7 +303,7 @@ class AITickets(commands.Cog):
         self._ticket_categories = {}
         self._ticket_logs = {}
 
-        # Indexed messages/embeds from WATCH_CHANNEL_IDS: {channel_id: [ {text, date, label} ]}
+        # Indexed messages/embeds/components from WATCH_CHANNEL_IDS
         self._channel_index = {}
         self._sync_task = None
 
@@ -320,7 +320,8 @@ class AITickets(commands.Cog):
         parts = []
         if msg.content and msg.content.strip():
             parts.append(msg.content.strip())
-        for emb in msg.embeds:
+
+        for emb in getattr(msg, "embeds", None) or []:
             if emb.title:
                 parts.append(emb.title.strip())
             if emb.description:
@@ -333,13 +334,28 @@ class AITickets(commands.Cog):
             if emb.footer and emb.footer.text:
                 parts.append(emb.footer.text.strip())
 
+        # Extract Discord Components v2 text displays & nested containers (e.g. #rules-info)
+        def _walk_components(comps):
+            for comp in comps or []:
+                txt = getattr(comp, "content", None)
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+                accessory = getattr(comp, "accessory", None)
+                if accessory is not None:
+                    _walk_components([accessory])
+                children = getattr(comp, "children", None) or getattr(comp, "components", None)
+                if children:
+                    _walk_components(children)
+
+        _walk_components(getattr(msg, "components", None))
+
         combined = " | ".join(p for p in parts if p)
         combined = re.sub(r"\s+", " ", combined).strip()
         if not combined:
             return None
-        return combined[:900]
+        return combined[:1500]
 
-    async def _sync_watch_channels(self, limit_per_channel: int = 40) -> tuple[int, int]:
+    async def _sync_watch_channels(self, limit_per_channel: int = 100) -> tuple[int, int]:
         synced_channels = 0
         total_items = 0
         for cid, label in WATCH_CHANNEL_IDS.items():
@@ -347,7 +363,8 @@ class AITickets(commands.Cog):
             if chan is None:
                 try:
                     chan = await self.bot.fetch_channel(cid)
-                except Exception:
+                except Exception as exc:
+                    print(f"[AITickets] Could not fetch watch channel {cid}: {exc}")
                     continue
             if not hasattr(chan, "history"):
                 continue
@@ -366,7 +383,8 @@ class AITickets(commands.Cog):
                         "date": ts,
                         "text": flat,
                     })
-            except Exception:
+            except Exception as exc:
+                print(f"[AITickets] Failed to sync channel {cid}: {exc}")
                 continue
 
             entries.reverse()
@@ -379,33 +397,50 @@ class AITickets(commands.Cog):
         await self.bot.wait_until_ready()
         await asyncio.sleep(2)
         try:
-            await self._sync_watch_channels(limit_per_channel=40)
+            await self._sync_watch_channels(limit_per_channel=100)
         except Exception:
             pass
 
-    def _retrieve_channel_context(self, query_text: str, max_items: int = 12) -> list[str]:
+    def _retrieve_channel_context(self, query_text: str, max_items: int = 15) -> list[str]:
         if not self._channel_index:
             return []
 
         q_lower = (query_text or "").lower()
-        stop_words = {"the", "and", "for", "that", "this", "with", "you", "your", "are", "have", "from", "what", "when", "where", "who", "how", "can", "will", "just", "about", "there", "here"}
+        stop_words = {
+            "the", "and", "for", "that", "this", "with", "you", "your", "are",
+            "have", "from", "what", "when", "where", "who", "how", "can", "will",
+            "just", "about", "there", "here", "get", "does",
+        }
         words = [w for w in re.findall(r"[a-z0-9]{3,}", q_lower) if w not in stop_words]
+
+        synonyms = {
+            "picture": ["image", "photo", "photos", "pic", "media", "attach", "embed"],
+            "pictures": ["image", "photo", "photos", "pic", "media", "attach", "embed"],
+            "pic": ["picture", "image", "photo", "photos", "media"],
+            "perms": ["permission", "permissions", "role", "access", "level", "rank", "booster"],
+            "perm": ["permission", "permissions", "role", "access", "level", "rank", "booster"],
+            "image": ["picture", "photo", "photos", "pic", "media", "attach"],
+            "media": ["picture", "image", "photo", "photos", "video", "attach"],
+        }
+        expanded = set(words)
+        for w in words:
+            if w in synonyms:
+                expanded.update(synonyms[w])
+
         wants_sessions = any(k in q_lower for k in ("session", "coming", "next", "schedule", "time", "when", "host", "race", "event", "today", "tomorrow", "tonight"))
 
         scored = []
         for cid, entries in self._channel_index.items():
-            # Always include the latest 3 posts from Coming Sessions if user asks about sessions/events
             if cid == COMING_SESSIONS_CHANNEL_ID and wants_sessions:
                 for e in entries[-3:]:
                     scored.append((100, e))
 
             for e in entries:
                 text_l = e["text"].lower()
-                hits = sum(1 for w in words if w in text_l)
+                hits = sum(1 for w in expanded if w in text_l)
                 if hits > 0:
                     scored.append((hits, e))
 
-        # Sort by relevance score descending, deduplicate by text
         scored.sort(key=lambda x: x[0], reverse=True)
         seen = set()
         results = []
@@ -1288,7 +1323,7 @@ class AITickets(commands.Cog):
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
             f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}` | **Role Rosters:** `{len(role_lists)}`\n\n"
             f"**Setup & Training Commands:**\n"
-            f"• `{p}aiticket sync` — Re-sync all watched channels & embeds now\n"
+            f"• `{p}aiticket sync` — Re-sync all watched channels, embeds & components now\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
             f"• `{p}aiticket reviewchannel <#channel|off>` — Set where auto-learn approvals are sent\n"
             f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, roles, or multi-step routes\n"
@@ -1302,14 +1337,13 @@ class AITickets(commands.Cog):
 
     @aiticket.command(name="sync", aliases=["resync", "refresh"])
     async def aiticket_sync(self, ctx):
-        """Re-read recent messages & embeds from all watched channels."""
+        """Re-read recent messages, embeds & components from all watched channels."""
         async with ctx.typing():
-            chans, items = await self._sync_watch_channels(limit_per_channel=50)
+            chans, items = await self._sync_watch_channels(limit_per_channel=100)
         await ctx.send(f"✅ Synced **`{chans}/{len(WATCH_CHANNEL_IDS)}`** watched channels (**`{items}`** messages/embeds indexed).")
 
     @aiticket.command(name="reviewchannel", aliases=["logchannel", "approvals"])
     async def aiticket_reviewchannel(self, ctx, channel: discord.TextChannel = None):
-        """Set or clear the channel where proposed auto-learn items are approved or denied."""
         if channel is None:
             await self._update_settings({"review_channel_id": None})
             await ctx.send("Cleared auto-learn review channel (auto-learn will save directly if enabled).")
@@ -1758,8 +1792,8 @@ class AITickets(commands.Cog):
             "date": ts,
             "text": flat,
         })
-        if len(bucket) > 60:
-            self._channel_index[message.channel.id] = bucket[-60:]
+        if len(bucket) > 100:
+            self._channel_index[message.channel.id] = bucket[-100:]
 
     @commands.Cog.listener()
     async def on_command(self, ctx):
