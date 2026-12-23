@@ -112,6 +112,7 @@ Rules:
 - If the AI gave a wrong/incomplete answer and Staff corrected it, ALWAYS set "should_learn": true and write the corrected, clean rule.
 - If staff answered a reusable question/policy/fact with text only (e.g., who holds a role/title, a command to use, a rule, a link, or a FAQ), set "should_learn": true, "type": "fact", and write ONE clean, self-contained sentence in "fact" (no ticket usernames or private details).
 - If staff used a routing alias/command (excluding reply/close-only noise unless part of a workflow) or moved the ticket to a specific department category to handle a recurring type of request, set "should_learn": true, "type": "route", fill in "route" cleanly (without leading `-` on snippets), match any matching key from Known Modmail Aliases / Known Modmail Snippets into "snippets", and put any extra reply wording into "fact" (or null if none).
+- NEVER combine mutually exclusive department aliases (like Operations vs. Communications/Comms) into the same route. If a ticket asks for one specific branch, set "snippets" to ONLY the alias used for that branch and state explicitly in "description" which branch it is for (and which it is NOT for).
 """
 
 
@@ -176,7 +177,7 @@ YOU MUST RESPOND WITH VALID JSON ONLY in this exact format:
 RULES FOR "route":
 - Check if the user's message matches one of these configured workflow routes:
 {route_lines}
-- If it matches, set "route" to that exact route key and "needs_staff" to true.
+- If it matches, set "route" to that exact single route key and "needs_staff" to true.
 - Otherwise set "route" to "none".
 
 RULES FOR "reply" AND "needs_staff":
@@ -297,6 +298,7 @@ class AITickets(commands.Cog):
         self._pending_tasks = {}
         self._pending_messages = {}
         self._mod_active_channels = set()
+        self._routed_channels = set()
         self._greeted_channels = set()
         self._ai_reply_counts = {}
         self._ticket_actions = {}
@@ -1152,6 +1154,13 @@ class AITickets(commands.Cog):
         cat_id = None
         ping_text = None
 
+        # Single-route lock: never run a second route/category move on an already-routed ticket
+        if route_cfg and chan_id in self._routed_channels:
+            route_cfg = None
+            pending_commands = []
+        elif route_cfg and (route_cfg.get("handoff", True) or route_cfg.get("category_id")):
+            self._routed_channels.add(chan_id)
+
         if route_cfg:
             should_handoff = bool(route_cfg.get("handoff", True))
             if should_handoff:
@@ -1868,6 +1877,7 @@ class AITickets(commands.Cog):
     async def on_thread_close(self, thread, closer, silent, delete_channel, message, scheduled):
         chan_id = thread.channel.id
         self._mod_active_channels.discard(chan_id)
+        self._routed_channels.discard(chan_id)
         self._greeted_channels.discard(chan_id)
         self._ai_reply_counts.pop(chan_id, None)
 
