@@ -74,12 +74,27 @@ Guidelines:
 """
 
 
-LEARN_EXTRACTOR_PROMPT = """You extract reusable support knowledge from resolved Discord Modmail tickets.
-Read the ticket transcript below and determine if a staff member provided a clear, reusable answer, rule clarification, or fix that would help future members with the same question.
+LEARN_EXTRACTOR_PROMPT = """You analyze resolved Discord Modmail tickets (transcript, category moves, and staff actions taken) to propose reusable support knowledge or workflow routes.
+Return VALID JSON ONLY in this exact format:
+
+{
+  "should_learn": false,
+  "type": "none",
+  "fact": null,
+  "route": {
+    "name": "short_snake_case_key",
+    "snippets": [],
+    "category": null,
+    "handoff": true,
+    "description": "When this route should trigger"
+  }
+}
 
 Rules:
-- If the ticket is private/one-off (a specific user's ban appeal, a report against a specific player, personal drama, or unresolved), output ONLY: NONE
-- Otherwise, output ONE concise, self-contained bullet point (1-2 sentences max) stating the question/issue and the official answer/solution. Do not include usernames or private details."""
+- If the ticket is private/one-off (a specific user's ban appeal, a player report, personal drama, or unresolved), set "should_learn": false and "type": "none".
+- If staff answered a reusable question/policy with text only (no routing alias/command/category move needed), set "should_learn": true, "type": "fact", and write ONE clean, self-contained sentence in "fact" (no usernames or private details).
+- If staff used a routing alias/command or moved the ticket to a department category to handle a recurring type of request, set "should_learn": true, "type": "route", fill in "route" cleanly (without leading `-` on snippets), and put any extra reply wording into "fact" (or null if none).
+"""
 
 
 def build_system_prompt(
@@ -164,6 +179,75 @@ LEARNED KNOWLEDGE & STYLE NOTES:
 """
 
 
+class LearnApprovalView(discord.ui.View):
+    def __init__(self, cog, proposal: dict):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.proposal = proposal
+
+    async def _check_staff(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild and await self.cog._has_interaction_permission(interaction):
+            return True
+        await interaction.response.send_message("Only staff can approve or deny learned items.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Approve & Save", style=discord.ButtonStyle.success, emoji="✅")
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_staff(interaction):
+            return
+
+        saved_notes = []
+        ptype = str(self.proposal.get("type") or "fact").lower().strip()
+        fact = (self.proposal.get("fact") or "").strip()
+        route = self.proposal.get("route")
+
+        if ptype == "route" and isinstance(route, dict) and route.get("name"):
+            routes = await self.cog._get_routes()
+            key = re.sub(r"[^a-z0-9_]+", "_", str(route["name"]).lower()).strip("_") or "learned_route"
+            cat_obj = self.cog._find_category(interaction.guild, route.get("category"))
+            prefix = getattr(self.cog.bot, "prefix", "-")
+            snips = [
+                str(s).lower().strip().lstrip(prefix)
+                for s in (route.get("snippets") or [])
+                if s and str(s).lower() not in ("none", "null")
+            ]
+            routes[key] = {
+                "snippets": snips,
+                "category_id": cat_obj.id if cat_obj else None,
+                "role_id": None,
+                "handoff": bool(route.get("handoff", True)),
+                "description": str(route.get("description") or fact or "").strip(),
+            }
+            await self.cog._save_routes(routes)
+            saved_notes.append(f"Route `{key}`")
+
+        if fact:
+            count = await self.cog._add_learned_item(fact)
+            saved_notes.append(f"Memory (#{count})")
+
+        for child in self.children:
+            child.disabled = True
+
+        emb = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed(title="Proposed Auto-Learn Update")
+        emb.color = discord.Color.green()
+        summary = ", ".join(saved_notes) if saved_notes else "No changes"
+        emb.set_footer(text=f"Approved by {interaction.user.display_name} • Saved: {summary}")
+        await interaction.response.edit_message(embed=emb, view=self)
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger, emoji="❌")
+    async def deny(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_staff(interaction):
+            return
+
+        for child in self.children:
+            child.disabled = True
+
+        emb = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed(title="Proposed Auto-Learn Update")
+        emb.color = discord.Color.dark_grey()
+        emb.set_footer(text=f"Denied by {interaction.user.display_name}")
+        await interaction.response.edit_message(embed=emb, view=self)
+
+
 class AITickets(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -187,6 +271,8 @@ class AITickets(commands.Cog):
         self._mod_active_channels = set()
         self._greeted_channels = set()
         self._ai_reply_counts = {}
+        self._ticket_actions = {}
+        self._ticket_categories = {}
 
     # -------------------- CORE PERMISSIONS CHECK --------------------
 
@@ -243,6 +329,21 @@ class AITickets(commands.Cog):
 
         return False
 
+    async def _has_interaction_permission(self, interaction: discord.Interaction) -> bool:
+        class _ShimCtx:
+            def __init__(self, bot, user, guild, channel):
+                self.bot = bot
+                self.author = user
+                self.guild = guild
+                self.channel = channel
+                self.command = None
+
+        shim = _ShimCtx(self.bot, interaction.user, interaction.guild, interaction.channel)
+        if await self._has_bot_permission(shim):
+            return True
+        perms = getattr(interaction.user, "guild_permissions", None)
+        return bool(perms and (perms.administrator or perms.manage_messages or perms.manage_guild))
+
     async def cog_check(self, ctx) -> bool:
         if ctx.cog is self:
             return await self._has_bot_permission(ctx)
@@ -284,6 +385,10 @@ class AITickets(commands.Cog):
     async def _get_greeting_rule(self) -> str:
         settings = await self._get_settings()
         return str(settings.get("greeting_rule", ""))
+
+    async def _get_review_channel_id(self):
+        settings = await self._get_settings()
+        return settings.get("review_channel_id")
 
     async def _get_routes(self) -> dict:
         doc = await self.coll.find_one({"_id": "routes"})
@@ -638,25 +743,111 @@ class AITickets(commands.Cog):
         lines.reverse()
         return lines
 
-    async def _extract_and_save_from_channel(self, channel) -> str | None:
+    async def _propose_learn_from_channel(self, channel) -> str | None:
         if not self.client:
             return None
+        guild = getattr(channel, "guild", None)
+        review_chan_id = await self._get_review_channel_id()
+        review_chan = guild.get_channel(int(review_chan_id)) if (guild and review_chan_id) else None
+
         lines = await self._read_channel_transcript(channel, limit=25)
         if len(lines) < 2:
+            self._ticket_actions.pop(channel.id, None)
+            self._ticket_categories.pop(channel.id, None)
             return None
 
+        actions = list(dict.fromkeys(self._ticket_actions.pop(channel.id, [])))
+        initial_cat_id = self._ticket_categories.pop(channel.id, None)
+        current_cat_id = getattr(channel, "category_id", None)
+        current_cat_name = getattr(getattr(channel, "category", None), "name", None) or "None"
+        if initial_cat_id and current_cat_id and initial_cat_id != current_cat_id:
+            actions.append(f"moved_to_category: {current_cat_name}")
+
+        action_str = ", ".join(actions) if actions else "None"
         transcript = "\n".join(lines[-20:])
-        extracted = await self._generate_with_retry(
+
+        raw = await self._generate_with_retry(
             LEARN_EXTRACTOR_PROMPT,
-            f"Ticket Transcript:\n{transcript}",
-            json_mode=False,
+            (
+                f"Initial Category ID: {initial_cat_id or 'None'}\n"
+                f"Final Category: {current_cat_name}\n"
+                f"Staff Commands/Aliases Used: {action_str}\n\n"
+                f"Ticket Transcript:\n{transcript}"
+            ),
+            json_mode=True,
         )
-        cleaned = extracted.strip().lstrip("-• ").strip()
-        if not cleaned or cleaned.upper() == "NONE":
+
+        try:
+            proposal = json.loads(raw)
+        except Exception:
+            cleaned = raw.strip().lstrip("-• ").strip()
+            if not cleaned or cleaned.upper() == "NONE":
+                return None
+            proposal = {
+                "should_learn": True,
+                "type": "fact",
+                "fact": cleaned,
+                "route": None,
+            }
+
+        if not isinstance(proposal, dict) or not proposal.get("should_learn"):
             return None
 
-        await self._add_learned_item(cleaned)
-        return cleaned
+        ptype = str(proposal.get("type") or "fact").lower().strip()
+        fact = (proposal.get("fact") or "").strip()
+        route = proposal.get("route") if isinstance(proposal.get("route"), dict) else None
+
+        # Fallback to direct save if no review channel is configured.
+        if review_chan is None:
+            if ptype == "route" and route and route.get("name"):
+                routes = await self._get_routes()
+                key = re.sub(r"[^a-z0-9_]+", "_", str(route["name"]).lower()).strip("_") or "learned_route"
+                cat_obj = self._find_category(guild, route.get("category"))
+                snips = [
+                    str(s).lower().strip().lstrip(self.bot.prefix)
+                    for s in (route.get("snippets") or [])
+                    if s and str(s).lower() not in ("none", "null")
+                ]
+                routes[key] = {
+                    "snippets": snips,
+                    "category_id": cat_obj.id if cat_obj else None,
+                    "role_id": None,
+                    "handoff": bool(route.get("handoff", True)),
+                    "description": str(route.get("description") or fact or "").strip(),
+                }
+                await self._save_routes(routes)
+            if fact:
+                await self._add_learned_item(fact)
+            return fact or (route.get("name") if route else None)
+
+        emb = discord.Embed(
+            title="Proposed Auto-Learn Update",
+            color=discord.Color.blurple(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        emb.add_field(name="Source Ticket", value=f"#{channel.name}", inline=True)
+        emb.add_field(name="Type", value=ptype.title(), inline=True)
+        emb.add_field(name="Observed Actions", value=action_str[:1024], inline=False)
+        if fact:
+            emb.add_field(name="Fact / Reply Guidance", value=fact[:1024], inline=False)
+        if ptype == "route" and route:
+            snips = ", ".join(f"`{s}`" for s in (route.get("snippets") or [])) or "None"
+            emb.add_field(
+                name=f"Route: `{route.get('name') or 'learned_route'}`",
+                value=(
+                    f"**Trigger:** {route.get('description') or 'N/A'}\n"
+                    f"**Aliases/Snippets:** {snips}\n"
+                    f"**Category:** `{route.get('category') or 'None'}`\n"
+                    f"**Handoff:** `{bool(route.get('handoff', True))}`"
+                )[:1024],
+                inline=False,
+            )
+
+        await review_chan.send(embed=emb, view=LearnApprovalView(self, proposal))
+        return fact or (route.get("name") if route else None)
+
+    async def _extract_and_save_from_channel(self, channel) -> str | None:
+        return await self._propose_learn_from_channel(channel)
 
     # -------------------- AUTO-REPLY & WORKFLOW EXECUTION --------------------
 
@@ -902,25 +1093,39 @@ class AITickets(commands.Cog):
         role_lists = await self._get_role_lists()
         info = await self._get_server_info()
         greeting = await self._get_greeting_snippet()
+        review_chan_id = await self._get_review_channel_id()
+        review_display = f"<#{review_chan_id}>" if review_chan_id else "`None`"
         current_model = await self._get_model() if self.client else "N/A"
         p = ctx.prefix
         await ctx.send(
             f"**Support Auto-Responder:** `{'ON' if enabled else 'OFF'}` | "
             f"**Auto-Learn:** `{'ON' if autolearn else 'OFF'}` | "
+            f"**Review Channel:** {review_display} | "
             f"**Model:** `{current_model}`\n"
             f"**Greeting Alias/Snippet:** `{greeting if greeting else 'None'}` | "
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
             f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}` | **Role Rosters:** `{len(role_lists)}`\n\n"
             f"**Setup & Training Commands:**\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
+            f"• `{p}aiticket reviewchannel <#channel|off>` — Set where auto-learn approvals are sent\n"
             f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, roles, or multi-step routes\n"
             f"• `{p}aiticket roles` — View or remove live Discord role rosters\n"
             f"• `{p}aiticket greeting <alias_or_snippet|none>` — Set or clear the welcome greeting alias/snippet\n"
             f"• `{p}aiticket info <text>` — Set server/game overview & rules\n"
-            f"• `{p}aiticket learn` — Extract & save the Q&A from this ticket\n"
+            f"• `{p}aiticket learn` — Propose/save reusable knowledge from this ticket\n"
             f"• `{p}aiticket memory` / `forget <#>` — View or delete learned facts\n"
             f"• `{p}aiticket routes` / `route add` / `route remove <name>` — Manage workflow routes"
         )
+
+    @aiticket.command(name="reviewchannel", aliases=["logchannel", "approvals"])
+    async def aiticket_reviewchannel(self, ctx, channel: discord.TextChannel = None):
+        """Set or clear the channel where proposed auto-learn items are approved or denied."""
+        if channel is None:
+            await self._update_settings({"review_channel_id": None})
+            await ctx.send("Cleared auto-learn review channel (auto-learn will save directly if enabled).")
+            return
+        await self._update_settings({"review_channel_id": channel.id})
+        await ctx.send(f"✅ Auto-learn approval logs will now be sent to {channel.mention}.")
 
     def _extract_direct_role_instruction(self, instruction: str) -> tuple[str, int] | None:
         role_match = re.search(r"\brole\s+(\d{15,22})\b", instruction, flags=re.IGNORECASE)
@@ -1286,19 +1491,23 @@ class AITickets(commands.Cog):
             return
         async with ctx.typing():
             try:
-                learned = await self._extract_and_save_from_channel(ctx.channel)
+                learned = await self._propose_learn_from_channel(ctx.channel)
             except Exception as exc:
                 await ctx.send(f"⚠️ Failed to learn from this ticket: `{exc}`")
                 return
 
         if not learned:
             await ctx.send(
-                "ℹ️ Nothing reusable found to save. "
+                "ℹ️ Nothing reusable found to propose or save. "
                 f"You can still teach it manually with `{ctx.prefix}aiticket teach <info>`."
             )
             return
 
-        await ctx.send(f"🧠 Learned from this ticket and saved:\n> {learned}")
+        review_chan_id = await self._get_review_channel_id()
+        if review_chan_id:
+            await ctx.send(f"🧠 Sent a proposed auto-learn update to <#{review_chan_id}> for approval.")
+        else:
+            await ctx.send(f"🧠 Learned from this ticket and saved:\n> {learned}")
 
     @aiticket.command(name="autolearn")
     async def aiticket_autolearn(self, ctx):
@@ -1347,7 +1556,22 @@ class AITickets(commands.Cog):
     # -------------------- MODMAIL EVENTS --------------------
 
     @commands.Cog.listener()
+    async def on_command(self, ctx):
+        if not ctx.guild or not ctx.channel or getattr(ctx.author, "bot", False):
+            return
+        chan_id = ctx.channel.id
+        if chan_id not in self._mod_active_channels and chan_id not in self._ticket_categories:
+            return
+        cmd_name = (ctx.invoked_with or "").lower()
+        if not cmd_name or cmd_name in ("ai", "aiticket", "reply", "r", "areply", "ar", "freply", "fr", "fareply", "far"):
+            return
+        self._ticket_actions.setdefault(chan_id, []).append(f"command: {cmd_name}")
+
+    @commands.Cog.listener()
     async def on_thread_ready(self, thread, creator, category, initial_message):
+        chan_id = thread.channel.id
+        self._ticket_categories[chan_id] = getattr(thread.channel, "category_id", None) or getattr(category, "id", None)
+
         if await self._is_enabled():
             greeting_name = await self._get_greeting_snippet()
             if greeting_name:
@@ -1363,7 +1587,7 @@ class AITickets(commands.Cog):
                                 log_title=f"Support Team Auto-Greeting ({kind}: `{greeting_name}`)",
                                 color=discord.Color.blurple(),
                             )
-                            self._greeted_channels.add(thread.channel.id)
+                            self._greeted_channels.add(chan_id)
                         except Exception as exc:
                             await thread.channel.send(f"⚠️ Could not send auto-greeting: `{exc}`")
 
@@ -1372,10 +1596,12 @@ class AITickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_thread_reply(self, thread, from_mod, message, anonymous, plain):
+        chan_id = thread.channel.id
+        self._ticket_categories.setdefault(chan_id, getattr(thread.channel, "category_id", None))
         if from_mod:
             author_id = getattr(getattr(message, "author", None), "id", None)
             if author_id != getattr(self.bot.user, "id", None):
-                self._mod_active_channels.add(thread.channel.id)
+                self._mod_active_channels.add(chan_id)
             return
         if message:
             self._queue_user_message(thread, message.content or "")
@@ -1389,9 +1615,11 @@ class AITickets(commands.Cog):
         self._ai_reply_counts.pop(chan_id, None)
 
         if not had_mod_reply or not await self._is_autolearn_enabled():
+            self._ticket_actions.pop(chan_id, None)
+            self._ticket_categories.pop(chan_id, None)
             return
         try:
-            await self._extract_and_save_from_channel(thread.channel)
+            await self._propose_learn_from_channel(thread.channel)
         except Exception:
             pass
 
