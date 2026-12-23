@@ -74,7 +74,7 @@ Guidelines:
 """
 
 
-LEARN_EXTRACTOR_PROMPT = """You analyze resolved Discord Modmail tickets (transcript, category moves, staff actions, and EXISTING knowledge/routes) to propose smart, reusable updates.
+LEARN_EXTRACTOR_PROMPT = """You analyze resolved Discord Modmail tickets (transcript, category moves, staff actions, known aliases/snippets, and EXISTING knowledge/routes) to propose smart, reusable updates.
 Return VALID JSON ONLY in this exact format:
 
 {
@@ -95,7 +95,7 @@ Rules:
 - If EXISTING KNOWLEDGE or EXISTING ROUTES already covers the exact same answer/action with no correction or new detail, set "should_learn": false and "type": "none" to avoid duplicates.
 - If the AI gave a wrong/incomplete answer and Staff corrected it, ALWAYS set "should_learn": true and write the corrected, clean rule.
 - If staff answered a reusable question/policy/fact with text only (e.g., who holds a role/title, a command to use, a rule, a link, or a FAQ), set "should_learn": true, "type": "fact", and write ONE clean, self-contained sentence in "fact" (no ticket usernames or private details).
-- If staff used a routing alias/command (excluding reply/close-only noise unless part of a workflow) or moved the ticket to a specific department category to handle a recurring type of request, set "should_learn": true, "type": "route", fill in "route" cleanly (without leading `-` on snippets), and put any extra reply wording into "fact" (or null if none).
+- If staff used a routing alias/command (excluding reply/close-only noise unless part of a workflow) or moved the ticket to a specific department category to handle a recurring type of request, set "should_learn": true, "type": "route", fill in "route" cleanly (without leading `-` on snippets), match any matching key from Known Modmail Aliases / Known Modmail Snippets into "snippets", and put any extra reply wording into "fact" (or null if none).
 """
 
 
@@ -724,7 +724,15 @@ class AITickets(commands.Cog):
         guild = thread.channel.guild
         target_cat = guild.get_channel(int(category_id))
         if isinstance(target_cat, discord.CategoryChannel) and thread.channel.category_id != target_cat.id:
-            await thread.channel.edit(category=target_cat, reason="Ticket Workflow Routing")
+            try:
+                await thread.channel.edit(
+                    category=target_cat,
+                    sync_permissions=True,
+                    reason="Ticket Workflow Routing",
+                )
+            except TypeError:
+                await thread.channel.edit(category=target_cat, reason="Ticket Workflow Routing")
+                await thread.channel.edit(sync_permissions=True)
             return target_cat.name
         return None
 
@@ -753,7 +761,6 @@ class AITickets(commands.Cog):
         review_chan_id = await self._get_review_channel_id()
         review_chan = guild.get_channel(int(review_chan_id)) if (guild and review_chan_id) else None
 
-        # Use in-memory cache first so instant channel deletion on close never loses messages
         lines = list(self._ticket_logs.pop(channel.id, []))
         if len(lines) < 2:
             try:
@@ -785,6 +792,11 @@ class AITickets(commands.Cog):
             for k, v in existing_routes.items()
         ) if existing_routes else "None."
 
+        known_aliases = sorted((getattr(self.bot, "aliases", None) or {}).keys())[:40]
+        known_snippets = sorted((getattr(self.bot, "snippets", None) or {}).keys())[:40]
+        alias_hint = ", ".join(known_aliases) if known_aliases else "None"
+        snippet_hint = ", ".join(known_snippets) if known_snippets else "None"
+
         action_str = ", ".join(actions) if actions else "None"
         transcript = "\n".join(lines[-20:])
 
@@ -793,6 +805,8 @@ class AITickets(commands.Cog):
             (
                 f"EXISTING KNOWLEDGE:\n{facts_block}\n\n"
                 f"EXISTING ROUTES:\n{routes_block}\n\n"
+                f"Known Modmail Aliases: {alias_hint}\n"
+                f"Known Modmail Snippets: {snippet_hint}\n"
                 f"Final Category: {current_cat_name}\n"
                 f"Staff Commands/Aliases Used: {action_str}\n\n"
                 f"Ticket Transcript:\n{transcript}"
@@ -820,7 +834,6 @@ class AITickets(commands.Cog):
         fact = (proposal.get("fact") or "").strip()
         route = proposal.get("route") if isinstance(proposal.get("route"), dict) else None
 
-        # Fallback to direct save if no review channel is configured.
         if review_chan is None:
             if ptype == "route" and route and route.get("name"):
                 routes = await self._get_routes()
@@ -1040,7 +1053,7 @@ class AITickets(commands.Cog):
             try:
                 moved_cat_name = await self._move_thread_to_category(thread, cat_id)
                 if moved_cat_name:
-                    await thread.channel.send(f"📂 Moved ticket to category **`{moved_cat_name}`**.")
+                    await thread.channel.send(f"📂 Moved ticket to category **`{moved_cat_name}`** (permissions synced).")
             except Exception as exc:
                 await thread.channel.send(f"⚠️ Could not move ticket category: `{exc}`")
 
@@ -1588,7 +1601,14 @@ class AITickets(commands.Cog):
         cmd_name = (ctx.invoked_with or "").lower()
         if not cmd_name or cmd_name in ("ai", "aiticket", "reply", "r", "areply", "ar", "freply", "fr", "fareply", "far"):
             return
-        self._ticket_actions.setdefault(chan_id, []).append(f"command: {cmd_name}")
+        raw_tail = ""
+        if getattr(ctx, "message", None) and ctx.message.content:
+            after = ctx.message.content.lstrip(ctx.prefix).strip()
+            parts = after.split(None, 1)
+            if len(parts) == 2:
+                raw_tail = parts[1].strip()
+        entry = f"command: {cmd_name}" + (f" ({raw_tail[:80]})" if raw_tail else "")
+        self._ticket_actions.setdefault(chan_id, []).append(entry)
 
     @commands.Cog.listener()
     async def on_thread_ready(self, thread, creator, category, initial_message):
