@@ -980,34 +980,56 @@ class AITickets(commands.Cog):
         action_str = ", ".join(actions) if actions else "None"
         transcript = "\n".join(lines[-20:])
 
-        raw = await self._generate_with_retry(
-            LEARN_EXTRACTOR_PROMPT,
-            (
-                f"EXISTING KNOWLEDGE:\n{facts_block}\n\n"
-                f"EXISTING ROUTES:\n{routes_block}\n\n"
-                f"Known Modmail Aliases: {alias_hint}\n"
-                f"Known Modmail Snippets: {snippet_hint}\n"
-                f"Final Category: {current_cat_name}\n"
-                f"Staff Commands/Aliases Used: {action_str}\n\n"
-                f"Ticket Transcript:\n{transcript}"
-            ),
-            json_mode=True,
+        prompt_text = (
+            f"EXISTING KNOWLEDGE:\n{facts_block}\n\n"
+            f"EXISTING ROUTES:\n{routes_block}\n\n"
+            f"Known Modmail Aliases: {alias_hint}\n"
+            f"Known Modmail Snippets: {snippet_hint}\n"
+            f"Final Category: {current_cat_name}\n"
+            f"Staff Commands/Aliases Used: {action_str}\n\n"
+            f"Ticket Transcript:\n{transcript}"
         )
 
         try:
-            proposal = json.loads(raw)
-        except Exception:
-            cleaned = raw.strip().lstrip("-• ").strip()
-            if not cleaned or cleaned.upper() == "NONE":
-                return None
-            proposal = {
-                "should_learn": True,
-                "type": "fact",
-                "fact": cleaned,
-                "route": None,
-            }
+            raw = await self._generate_with_retry(
+                LEARN_EXTRACTOR_PROMPT,
+                prompt_text,
+                json_mode=True,
+            )
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "400" in err_l or "failed_generation" in err_l or "validate json" in err_l:
+                raw = await self._generate_with_retry(
+                    LEARN_EXTRACTOR_PROMPT,
+                    prompt_text,
+                    json_mode=False,
+                )
+            else:
+                raise
 
-        if not isinstance(proposal, dict) or not proposal.get("should_learn"):
+        raw_clean = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            (raw or "").strip(),
+            flags=re.IGNORECASE | re.MULTILINE,
+        ).strip()
+
+        try:
+            proposal = json.loads(raw_clean)
+        except Exception:
+            json_match = re.search(r"\{.*\}", raw_clean, flags=re.DOTALL)
+            if json_match:
+                try:
+                    proposal = json.loads(json_match.group(0))
+                except Exception:
+                    proposal = None
+            else:
+                proposal = None
+
+        if not isinstance(proposal, dict):
+            return None
+
+        if not proposal.get("should_learn"):
             return None
 
         ptype = str(proposal.get("type") or "fact").lower().strip()
