@@ -563,6 +563,10 @@ class AITickets(commands.Cog):
         settings = await self._get_settings()
         return str(settings.get("handoff_ping", ""))
 
+    async def _get_handoff_category_id(self):
+        settings = await self._get_settings()
+        return settings.get("handoff_category_id")
+
     async def _get_greeting_snippet(self) -> str:
         settings = await self._get_settings()
         return str(settings.get("greeting_snippet", ""))
@@ -1229,6 +1233,12 @@ class AITickets(commands.Cog):
             if default_ping:
                 ping_text = default_ping
 
+        # If AI couldn't handle it and no specific route set a category, move to fallback handoff category
+        if needs_staff and not cat_id:
+            fallback_cat_id = await self._get_handoff_category_id()
+            if fallback_cat_id:
+                cat_id = fallback_cat_id
+
         status_bits = []
         if route_cfg:
             status_bits.append(f"Route: `{route_key}`")
@@ -1358,6 +1368,7 @@ class AITickets(commands.Cog):
             f"• `{p}aiticket sync` — Re-sync all watched channels, embeds & components now\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
             f"• `{p}aiticket reviewchannel <#channel|off>` — Set where auto-learn approvals are sent\n"
+            f"• `{p}aiticket handoffcat <name or ID|none>` — Set fallback category when AI hands off without a route\n"
             f"• `{p}aiticket teach <anything in plain English>` — Teach facts, rules, tone, greetings, roles, or multi-step routes\n"
             f"• `{p}aiticket roles` — View or remove live Discord role rosters\n"
             f"• `{p}aiticket greeting <alias_or_snippet|none>` — Set or clear the welcome greeting alias/snippet\n"
@@ -1670,6 +1681,29 @@ class AITickets(commands.Cog):
         ping_str = f"<@&{clean_id}>"
         await self._update_settings({"handoff_ping": ping_str})
         await ctx.send(f"✅ Default staff escalation ping set to {ping_str}.")
+
+    @aiticket.command(name="handoffcat", aliases=["handoffcategory", "fallbackcat"])
+    async def aiticket_handoffcat(self, ctx, *, category: str = None):
+        """Set or clear the category tickets move to when AI hands off without a specific route."""
+        if not category:
+            current = await self._get_handoff_category_id()
+            if not current:
+                await ctx.send(f"No default handoff category set. Use `{ctx.prefix}aiticket handoffcat <name or ID>`.")
+            else:
+                cat_obj = ctx.guild.get_channel(int(current)) if ctx.guild else None
+                name = f"`{cat_obj.name}`" if cat_obj else f"`{current}`"
+                await ctx.send(f"Default staff handoff category: {name}")
+            return
+        if category.lower() in ("none", "off", "clear"):
+            await self._update_settings({"handoff_category_id": None})
+            await ctx.send("Cleared default staff handoff category.")
+            return
+        cat_obj = self._find_category(ctx.guild, category)
+        if not cat_obj:
+            await ctx.send(f"Could not find a category matching `{category}`.")
+            return
+        await self._update_settings({"handoff_category_id": cat_obj.id})
+        await ctx.send(f"✅ Default staff handoff category set to **`{cat_obj.name}`** (`{cat_obj.id}`).")
 
     @aiticket.group(name="route", aliases=["routes"], invoke_without_command=True)
     async def aiticket_route(self, ctx):
