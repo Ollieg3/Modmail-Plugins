@@ -1305,13 +1305,15 @@ class AITickets(commands.Cog):
         if needs_staff:
             await self._mark_channel_disabled(chan_id)
 
-        if not ping_text and needs_staff:
+        # Only use the default handoff ping if no route-specific role_id is set
+        # and we are NOT running a Modmail alias/command that already handles pings.
+        if not ping_text and needs_staff and not pending_commands:
             default_ping = await self._get_handoff_ping()
             if default_ping:
                 ping_text = default_ping
 
-        # If AI couldn't handle it and no specific route set a category, move to fallback handoff category
-        if needs_staff and not cat_id:
+        # Skip fallback category move if the route's alias/command already handles moving.
+        if needs_staff and not cat_id and not pending_commands:
             fallback_cat_id = await self._get_handoff_category_id()
             if fallback_cat_id:
                 cat_id = fallback_cat_id
