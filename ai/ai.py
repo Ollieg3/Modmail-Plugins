@@ -287,7 +287,7 @@ class AITickets(commands.Cog):
         self.client = (
             OpenAI(
                 api_key=self.api_key,
-                base_url="https://api.groq.com/openai/v1",
+                base_url="[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
             )
             if (OpenAI and self.api_key)
             else None
@@ -1002,7 +1002,7 @@ class AITickets(commands.Cog):
             )
         except Exception as exc:
             err_l = str(exc).lower()
-            if "400" in err_l or "failed_generation" in err_l or "validate json" in err_l:
+            if "400" in err_l or "failed_generation" in err_l or "validate json" in err_l or "failed to generate json" in err_l:
                 raw = await self._generate_with_retry(
                     LEARN_EXTRACTOR_PROMPT,
                     prompt_text,
@@ -1112,8 +1112,14 @@ class AITickets(commands.Cog):
         self._pending_tasks[chan_id] = asyncio.create_task(self._flush_after_delay(thread))
 
     def _parse_ai_decision(self, raw_text: str) -> dict:
+        cleaned = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            (raw_text or "").strip(),
+            flags=re.IGNORECASE | re.MULTILINE,
+        ).strip()
         try:
-            data = json.loads(raw_text)
+            data = json.loads(cleaned)
             if isinstance(data, dict):
                 return {
                     "route": str(data.get("route", "none")).lower().strip(),
@@ -1122,7 +1128,19 @@ class AITickets(commands.Cog):
                 }
         except Exception:
             pass
-        return {"route": "none", "needs_staff": False, "reply": raw_text.strip()}
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            try:
+                data = json.loads(match.group(0))
+                if isinstance(data, dict):
+                    return {
+                        "route": str(data.get("route", "none")).lower().strip(),
+                        "needs_staff": bool(data.get("needs_staff", False)),
+                        "reply": str(data.get("reply", "")).strip(),
+                    }
+            except Exception:
+                pass
+        return {"route": "none", "needs_staff": False, "reply": cleaned}
 
     async def _send_dm_and_log(self, thread, text: str, log_title: str, color: discord.Color, footer: str = None, ping: str = None) -> None:
         role_mentions = re.findall(r"<@&\d+>", text)
@@ -1327,7 +1345,14 @@ class AITickets(commands.Cog):
 
         try:
             async with thread.channel.typing():
-                raw_reply = await self._generate_with_retry(system_prompt, prompt, json_mode=True)
+                try:
+                    raw_reply = await self._generate_with_retry(system_prompt, prompt, json_mode=True)
+                except Exception as exc:
+                    err_l = str(exc).lower()
+                    if "400" in err_l or "failed_generation" in err_l or "failed to generate json" in err_l or "validate json" in err_l:
+                        raw_reply = await self._generate_with_retry(system_prompt, prompt, json_mode=False)
+                    else:
+                        raise
         except Exception as exc:
             await thread.channel.send(f"⚠️ Groq auto-reply failed: `{exc}`")
             return
@@ -1459,8 +1484,21 @@ class AITickets(commands.Cog):
 
         async with ctx.typing():
             try:
-                raw = await self._generate_with_retry(TEACH_PARSER_PROMPT, instruction, json_mode=True)
-                parsed = json.loads(raw)
+                try:
+                    raw = await self._generate_with_retry(TEACH_PARSER_PROMPT, instruction, json_mode=True)
+                except Exception as exc:
+                    err_l = str(exc).lower()
+                    if "400" in err_l or "failed_generation" in err_l or "failed to generate json" in err_l or "validate json" in err_l:
+                        raw = await self._generate_with_retry(TEACH_PARSER_PROMPT, instruction, json_mode=False)
+                    else:
+                        raise
+                raw_clean = re.sub(
+                    r"^```(?:json)?\s*|\s*```$",
+                    "",
+                    (raw or "").strip(),
+                    flags=re.IGNORECASE | re.MULTILINE,
+                ).strip()
+                parsed = json.loads(raw_clean)
                 if not isinstance(parsed, dict):
                     parsed = {}
             except Exception:
