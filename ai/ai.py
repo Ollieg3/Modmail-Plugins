@@ -287,7 +287,7 @@ class AITickets(commands.Cog):
         self.client = (
             OpenAI(
                 api_key=self.api_key,
-                base_url="[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
+                base_url="https://api.groq.com/openai/v1",
             )
             if (OpenAI and self.api_key)
             else None
@@ -547,6 +547,56 @@ class AITickets(commands.Cog):
             upsert=True,
         )
 
+    async def _get_channel_state_doc(self) -> dict:
+        doc = await self.coll.find_one({"_id": "channel_states"})
+        return doc or {}
+
+    async def _is_channel_disabled(self, chan_id: int) -> bool:
+        if chan_id in self._mod_active_channels:
+            return True
+        doc = await self._get_channel_state_doc()
+        disabled = set(doc.get("disabled_channels") or [])
+        if chan_id in disabled:
+            self._mod_active_channels.add(chan_id)
+            return True
+        return False
+
+    async def _is_channel_routed(self, chan_id: int) -> bool:
+        if chan_id in self._routed_channels:
+            return True
+        doc = await self._get_channel_state_doc()
+        routed = set(doc.get("routed_channels") or [])
+        if chan_id in routed:
+            self._routed_channels.add(chan_id)
+            return True
+        return False
+
+    async def _mark_channel_disabled(self, chan_id: int) -> None:
+        self._mod_active_channels.add(chan_id)
+        await self.coll.update_one(
+            {"_id": "channel_states"},
+            {"$addToSet": {"disabled_channels": chan_id}},
+            upsert=True,
+        )
+
+    async def _mark_channel_routed(self, chan_id: int) -> None:
+        self._routed_channels.add(chan_id)
+        await self.coll.update_one(
+            {"_id": "channel_states"},
+            {"$addToSet": {"routed_channels": chan_id}},
+            upsert=True,
+        )
+
+    async def _clear_channel_ai_lock(self, chan_id: int) -> None:
+        self._mod_active_channels.discard(chan_id)
+        self._routed_channels.discard(chan_id)
+        self._ai_reply_counts.pop(chan_id, None)
+        await self.coll.update_one(
+            {"_id": "channel_states"},
+            {"$pull": {"disabled_channels": chan_id, "routed_channels": chan_id}},
+            upsert=True,
+        )
+
     async def _is_enabled(self) -> bool:
         settings = await self._get_settings()
         return bool(settings.get("enabled", True))
@@ -733,7 +783,7 @@ class AITickets(commands.Cog):
 
     async def _generate_with_retry(self, system_msg: str, user_msg: str, json_mode: bool = False) -> str:
         model = await self._get_model()
-        delays = [3, 8, 15]
+        delays = [2, 5, 10]
 
         for attempt in range(len(delays) + 1):
             try:
@@ -745,7 +795,16 @@ class AITickets(commands.Cog):
                     self._resolved_model = model
                     await self._update_settings({"model": model})
                     continue
-                if ("429" in err or "rate_limit" in err) and attempt < len(delays):
+                is_conn_err = any(
+                    k in err
+                    for k in ("connection", "connect", "timeout", "timed out", "reset", "broken pipe", "eof", "apiconnection")
+                )
+                if (is_conn_err or "429" in err or "rate_limit" in err) and attempt < len(delays):
+                    if is_conn_err and OpenAI and self.api_key:
+                        self.client = OpenAI(
+                            api_key=self.api_key,
+                            base_url="https://api.groq.com/openai/v1",
+                        )
                     await asyncio.sleep(delays[attempt])
                     continue
                 raise
@@ -1093,13 +1152,13 @@ class AITickets(commands.Cog):
 
     # -------------------- AUTO-REPLY & WORKFLOW EXECUTION --------------------
 
-    def _queue_user_message(self, thread, text: str) -> None:
+    async def _queue_user_message(self, thread, text: str) -> None:
         text = text.strip()
         if not text:
             return
 
         chan_id = thread.channel.id
-        if chan_id in self._mod_active_channels:
+        if await self._is_channel_disabled(chan_id):
             return
         if self._ai_reply_counts.get(chan_id, 0) >= self.max_ai_turns_per_ticket:
             return
@@ -1199,11 +1258,11 @@ class AITickets(commands.Cog):
         ping_text = None
 
         # Single-route lock: never run a second route/category move on an already-routed ticket
-        if route_cfg and chan_id in self._routed_channels:
+        if route_cfg and await self._is_channel_routed(chan_id):
             route_cfg = None
             pending_commands = []
         elif route_cfg and (route_cfg.get("handoff", True) or route_cfg.get("category_id")):
-            self._routed_channels.add(chan_id)
+            await self._mark_channel_routed(chan_id)
 
         if route_cfg:
             should_handoff = bool(route_cfg.get("handoff", True))
@@ -1244,7 +1303,7 @@ class AITickets(commands.Cog):
                 ping_text = f"<@&{role_id}>"
 
         if needs_staff:
-            self._mod_active_channels.add(chan_id)
+            await self._mark_channel_disabled(chan_id)
 
         if not ping_text and needs_staff:
             default_ping = await self._get_handoff_ping()
@@ -1306,7 +1365,7 @@ class AITickets(commands.Cog):
 
         messages = self._pending_messages.pop(chan_id, [])
         self._pending_tasks.pop(chan_id, None)
-        if not messages or chan_id in self._mod_active_channels:
+        if not messages or await self._is_channel_disabled(chan_id):
             return
         if not await self._is_enabled() or OpenAI is None or not self.client:
             return
@@ -1390,6 +1449,7 @@ class AITickets(commands.Cog):
             f"**Server Info:** `{'Set' if info else 'Not set'}` | "
             f"**Learned Facts:** `{len(learned)}` | **Routes:** `{len(routes)}` | **Role Rosters:** `{len(role_lists)}`\n\n"
             f"**Setup & Training Commands:**\n"
+            f"• `{p}aiticket resume` — Re-enable AI auto-replies in the current ticket\n"
             f"• `{p}aiticket sync` — Re-sync all watched channels, embeds & components now\n"
             f"• `{p}aiticket toggle` / `on` / `off` — Turn auto-replies on or off\n"
             f"• `{p}aiticket reviewchannel <#channel|off>` — Set where auto-learn approvals are sent\n"
@@ -1402,6 +1462,13 @@ class AITickets(commands.Cog):
             f"• `{p}aiticket memory` / `forget <#>` — View or delete learned facts\n"
             f"• `{p}aiticket routes` / `route add` / `route remove <name>` — Manage workflow routes"
         )
+
+    @aiticket.command(name="resume", aliases=["enableticket", "unlock", "reopen"])
+    async def aiticket_resume(self, ctx):
+        """Re-enable AI auto-replies for the current ticket channel."""
+        chan_id = ctx.channel.id
+        await self._clear_channel_ai_lock(chan_id)
+        await ctx.send("✅ Re-enabled AI auto-replies for this ticket.")
 
     @aiticket.command(name="sync", aliases=["resync", "refresh"])
     async def aiticket_sync(self, ctx):
@@ -1945,7 +2012,7 @@ class AITickets(commands.Cog):
                             await thread.channel.send(f"⚠️ Could not send auto-greeting: `{exc}`")
 
         if initial_message:
-            self._queue_user_message(thread, initial_message.content or "")
+            await self._queue_user_message(thread, initial_message.content or "")
 
     @commands.Cog.listener()
     async def on_thread_reply(self, thread, from_mod, message, anonymous, plain):
@@ -1962,18 +2029,16 @@ class AITickets(commands.Cog):
         if from_mod:
             author_id = getattr(getattr(message, "author", None), "id", None)
             if author_id != getattr(self.bot.user, "id", None):
-                self._mod_active_channels.add(chan_id)
+                await self._mark_channel_disabled(chan_id)
             return
         if message:
-            self._queue_user_message(thread, message.content or "")
+            await self._queue_user_message(thread, message.content or "")
 
     @commands.Cog.listener()
     async def on_thread_close(self, thread, closer, silent, delete_channel, message, scheduled):
         chan_id = thread.channel.id
-        self._mod_active_channels.discard(chan_id)
-        self._routed_channels.discard(chan_id)
+        await self._clear_channel_ai_lock(chan_id)
         self._greeted_channels.discard(chan_id)
-        self._ai_reply_counts.pop(chan_id, None)
 
         if not await self._is_autolearn_enabled():
             self._ticket_actions.pop(chan_id, None)
